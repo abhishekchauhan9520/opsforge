@@ -1,0 +1,366 @@
+"""Sarvam AI /v2 gateway wrapping OpenAI SDK (chat/embed) and native SarvamAI SDK (decisions)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import random
+import re
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from dotenv import load_dotenv
+from openai import OpenAI
+from sarvamai import SarvamAI
+
+from core.state import LedgerEntry, OpsState
+
+logger = logging.getLogger(__name__)
+
+# Exact INR per 1M tokens: (input, cached_input, output)
+PRICING_INR_PER_1M: dict[str, tuple[float, float, float]] = {
+    "glm5.3-flash": (13.5, 2.5, 45.0),
+    "deepseekv4.1-flash-1214": (14.0, 0.25, 55.0),
+    "deepseekv4.1-flash-1017": (14.0, 0.25, 55.0),
+    "sarvam-prism": (4.0, 0.0, 0.0),
+    "clef": (20.0, 0.0, 0.0),
+    "sarvam-105b": (10.0, 0.25, 25.0),
+    "embeddinggemma-2": (2.0, 0.0, 0.0),
+}
+
+RETRYABLE_HTTP_STATUSES = {429, 500, 502, 503}
+NON_RETRYABLE_HTTP_STATUSES = {400, 402, 403, 413, 422}
+
+RETRYABLE_429_CODES = {
+    "rate_limit_exceeded_error",
+    "model_rate_limit_exceeded_error",
+    "audio_duration_busy_error",
+}
+NON_RETRYABLE_ERROR_CODES = {
+    "insufficient_quota_error",
+    "invalid_api_key_error",
+    "seat_budget_exhausted_error",
+}
+
+_SECRET_MASK_PATTERNS: list[re.Pattern[str]] = [
+    re.compile(r"sk[-_][A-Za-z0-9_-]{8,}"),
+    re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"ghp_[A-Za-z0-9]{10,}"),
+    re.compile(r"xoxb-[A-Za-z0-9-]{10,}"),
+    re.compile(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*", re.IGNORECASE),
+    re.compile(r"(api[_-]?key|subscription[_-]?key|password|token)\s*[:=]\s*['\"]?[^\s'\",;]+", re.IGNORECASE),
+]
+
+
+def mask_secrets(text: str) -> str:
+    """Mask any secret-like strings before logging exceptions."""
+    masked = text
+    for pat in _SECRET_MASK_PATTERNS:
+        masked = pat.sub("[REDACTED_SECRET]", masked)
+    return masked
+
+
+def estimate_inr(
+    model: str,
+    input_tokens: int,
+    cached_tokens: int = 0,
+    output_tokens: int = 0,
+) -> float:
+    """Compute exact estimated INR cost for a single call."""
+    in_rate, cached_rate, out_rate = PRICING_INR_PER_1M.get(model, (15.0, 0.0, 50.0))
+    uncached_in = max(0, int(input_tokens) - int(cached_tokens))
+    cost = (
+        (uncached_in * in_rate)
+        + (max(0, int(cached_tokens)) * cached_rate)
+        + (max(0, int(output_tokens)) * out_rate)
+    ) / 1_000_000.0
+    return round(cost, 8)
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    resp = getattr(exc, "response", None)
+    if resp is not None:
+        code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            return code
+    return None
+
+
+def _extract_error_code(exc: BaseException) -> str:
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        err = body.get("error")
+        if isinstance(err, dict):
+            code = err.get("code") or err.get("type") or ""
+            if isinstance(code, str):
+                return code.lower()
+        code = body.get("code") or body.get("type") or ""
+        if isinstance(code, str):
+            return code.lower()
+    code_attr = getattr(exc, "code", None)
+    if isinstance(code_attr, str):
+        return code_attr.lower()
+    msg = str(exc).lower()
+    for candidate in RETRYABLE_429_CODES | NON_RETRYABLE_ERROR_CODES:
+        if candidate in msg:
+            return candidate
+    return ""
+
+
+def _extract_retry_after(exc: BaseException) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(0.0, float(raw))
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def is_retryable_error(exc: BaseException) -> bool:
+    """Return True strictly for retryable Sarvam HTTP status/error subtypes."""
+    status = _extract_status_code(exc)
+    err_code = _extract_error_code(exc)
+
+    if err_code in NON_RETRYABLE_ERROR_CODES:
+        return False
+    if status in NON_RETRYABLE_HTTP_STATUSES:
+        return False
+    if status == 429:
+        if err_code == "seat_budget_exhausted_error":
+            return False
+        if err_code in RETRYABLE_429_CODES or err_code == "":
+            return True
+        return False
+    if status in {500, 502, 503}:
+        return True
+    return False
+
+
+class SarvamGateway:
+    """Per-instance Sarvam AI /v2 client with typed retries and thread-safe INR ledger."""
+
+    BASE_URL = "https://api.sarvam.ai/v2"
+    TIMEOUT_SECONDS = 65.0
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        openai_client: Any | None = None,
+        sarvam_client: Any | None = None,
+        max_retries: int = 4,
+        base_backoff: float = 0.5,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if api_key is None and (openai_client is None or sarvam_client is None):
+            load_dotenv(override=False)
+            api_key = os.getenv("SARVAM_API_KEY", "").strip()
+            if not api_key:
+                raise RuntimeError(
+                    "SARVAM_API_KEY not found in environment or .env file."
+                )
+
+        self._api_key = api_key or ""
+        self._lock = threading.Lock()
+        self._ledger: list[LedgerEntry] = []
+        self._max_retries = max_retries
+        self._base_backoff = base_backoff
+        self._sleep_fn = sleep_fn
+
+        self._openai = openai_client or OpenAI(
+            base_url=self.BASE_URL,
+            api_key=self._api_key,
+            timeout=self.TIMEOUT_SECONDS,
+            max_retries=0,  # Typed retries are managed strictly by this gateway.
+        )
+        self._sarvam = sarvam_client or SarvamAI(
+            api_subscription_key=self._api_key,
+            timeout=self.TIMEOUT_SECONDS,
+        )
+
+    def get_ledger(self) -> list[LedgerEntry]:
+        """Return a snapshot copy of this gateway instance's ledger."""
+        with self._lock:
+            return list(self._ledger)
+
+    def _record_entry(self, state: OpsState | None, entry: LedgerEntry) -> None:
+        with self._lock:
+            self._ledger.append(entry)
+            if state is not None:
+                state.ledger.append(entry)
+
+    def _call_with_retry(self, fn: Callable[[], Any], op_name: str) -> Any:
+        last_exc: BaseException | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                return fn()
+            except Exception as exc:
+                last_exc = exc
+                should_retry = is_retryable_error(exc) and attempt < self._max_retries
+                status = _extract_status_code(exc)
+                err_code = _extract_error_code(exc)
+                safe_msg = mask_secrets(str(exc))
+                if not should_retry:
+                    logger.error(
+                        "Sarvam %s failed (non-retryable or exhausted, status=%s, code=%s): %s",
+                        op_name,
+                        status,
+                        err_code,
+                        safe_msg,
+                    )
+                    raise
+                retry_after = _extract_retry_after(exc)
+                if retry_after is not None:
+                    delay = min(retry_after, 30.0)
+                else:
+                    jitter = random.uniform(0.0, 0.25 * (2**attempt))
+                    delay = min((self._base_backoff * (2**attempt)) + jitter, 20.0)
+                logger.warning(
+                    "Sarvam %s retry %d/%d (status=%s, code=%s) in %.2fs: %s",
+                    op_name,
+                    attempt + 1,
+                    self._max_retries,
+                    status,
+                    err_code,
+                    delay,
+                    safe_msg,
+                )
+                self._sleep_fn(delay)
+        assert last_exc is not None
+        raise last_exc
+
+    def chat_v2(
+        self,
+        *,
+        model: str,
+        messages: list[dict[str, Any]],
+        agent: str = "unknown",
+        state: OpsState | None = None,
+        max_tokens: int = 4096,
+        reasoning_effort: str | None = "low",
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        parallel_tool_calls: bool | None = None,
+        response_format: dict[str, Any] | None = None,
+        temperature: float | None = None,
+        extra_kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        """Call Sarvam /v2 chat completions API with typed retries and ledger accounting."""
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "messages": messages,
+            "max_tokens": max_tokens,
+        }
+        if reasoning_effort is not None:
+            kwargs["reasoning_effort"] = reasoning_effort
+        if tools is not None:
+            kwargs["tools"] = tools
+        if tool_choice is not None:
+            kwargs["tool_choice"] = tool_choice
+        if parallel_tool_calls is not None:
+            kwargs["parallel_tool_calls"] = parallel_tool_calls
+        if response_format is not None:
+            kwargs["response_format"] = response_format
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if extra_kwargs:
+            kwargs.update(extra_kwargs)
+
+        t0 = time.perf_counter()
+        resp = self._call_with_retry(
+            lambda: self._openai.chat.completions.create(**kwargs),
+            op_name=f"chat_v2[{agent}:{model}]",
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        usage = getattr(resp, "usage", None)
+        input_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+
+        cached_tokens = 0
+        prompt_details = getattr(usage, "prompt_tokens_details", None)
+        if prompt_details is not None:
+            cached_tokens = int(getattr(prompt_details, "cached_tokens", 0) or 0)
+
+        reasoning_tokens = 0
+        comp_details = getattr(usage, "completion_tokens_details", None)
+        if comp_details is not None:
+            reasoning_tokens = int(getattr(comp_details, "reasoning_tokens", 0) or 0)
+
+        request_id = str(getattr(resp, "id", "") or "")
+        cost_inr = estimate_inr(model, input_tokens, cached_tokens, output_tokens)
+
+        entry = LedgerEntry(
+            mission_id=state.mission_id if state is not None else "",
+            agent=agent,
+            model=model,
+            input_tokens=input_tokens,
+            cached_tokens=cached_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            latency_ms=latency_ms,
+            estimated_inr=cost_inr,
+            request_id=request_id,
+        )
+        self._record_entry(state, entry)
+        return resp
+
+    def decide(
+        self,
+        *,
+        state_payload: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        model: str = "sarvam-prism",
+        agent: str = "supervisor",
+        ops_state: OpsState | None = None,
+    ) -> Any:
+        """Call Sarvam native client.decisions.create (System One / Sarvam Prism)."""
+        t0 = time.perf_counter()
+        resp = self._call_with_retry(
+            lambda: self._sarvam.decisions.create(
+                model=model,
+                state=state_payload,
+                questions=questions,
+            ),
+            op_name=f"decide[{agent}:{model}]",
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        usage = getattr(resp, "usage", None)
+        input_tokens = int(getattr(usage, "input_tokens", 0) or 0)
+        output_tokens = int(getattr(usage, "output_tokens", 0) or 0)
+        cost_inr = estimate_inr(model, input_tokens, 0, output_tokens)
+
+        entry = LedgerEntry(
+            mission_id=ops_state.mission_id if ops_state is not None else "",
+            agent=agent,
+            model=model,
+            input_tokens=input_tokens,
+            cached_tokens=0,
+            output_tokens=output_tokens,
+            reasoning_tokens=0,
+            latency_ms=latency_ms,
+            estimated_inr=cost_inr,
+            request_id="",
+        )
+        self._record_entry(ops_state, entry)
+        return resp
+
+    def embed(
+        self,
+        *,
+        texts: list[str],
+        model: str = "embeddinggemma-2",
+        agent: str = "embedder",
+        state: OpsState | None = None,
+    ) -> list[list[float]]:
+        """Embedding stub ready for Day 3 RAG integration."""
+        raise NotImplementedError("embed() is reserved for Phase 3 (Day 3).")

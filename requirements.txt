@@ -1,0 +1,4 @@
+openai
+sarvamai==0.1.52
+python-dotenv
+pyyaml>=6.0

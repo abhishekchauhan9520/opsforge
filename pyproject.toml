@@ -1,0 +1,26 @@
+[project]
+name = "opsforge"
+version = "0.1.0"
+description = "Pure-Python multi-agent AI DevOps control plane powered exclusively by Sarvam AI /v2 APIs"
+requires-python = ">=3.11"
+dependencies = [
+    "openai",
+    "sarvamai==0.1.52",
+    "python-dotenv",
+    "pyyaml>=6.0",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "live: marks tests that hit live Sarvam AI APIs (deselect with '-m \"not live\"')",
+]
