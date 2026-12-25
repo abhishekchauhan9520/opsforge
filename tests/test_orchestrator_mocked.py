@@ -73,9 +73,13 @@ def test_orchestrator_mocked_audit_remediate_comms_judge_flow(tmp_path: Path) ->
     gw = MagicMock()
     gw.decide.side_effect = [
         _make_prism_choice("auditor", {"auditor": 0.95}),
+        # Round 0 dual gate: sarvam-prism + clef
         _make_auditor_prism("BLOCK", {"BLOCK": 0.9, "HUMAN_REVIEW": 0.1, "AUTO_APPROVE": 0.0}, 0.8, 0.2, 3.5),
+        _make_auditor_prism("BLOCK", {"BLOCK": 0.92, "HUMAN_REVIEW": 0.08, "AUTO_APPROVE": 0.0}, 0.85, 0.2, 3.6),
         _make_prism_choice("remediator", {"remediator": 0.92}),
+        # Round 1 dual gate: sarvam-prism + clef
         _make_auditor_prism("AUTO_APPROVE", {"AUTO_APPROVE": 0.96, "HUMAN_REVIEW": 0.04, "BLOCK": 0.0}, 0.05, 0.05, 0.2),
+        _make_auditor_prism("AUTO_APPROVE", {"AUTO_APPROVE": 0.95, "HUMAN_REVIEW": 0.05, "BLOCK": 0.0}, 0.05, 0.05, 0.2),
         _make_judge_prism(),
     ]
 

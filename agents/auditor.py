@@ -8,8 +8,9 @@ from typing import Any
 
 from agents._json_utils import hash_artifacts, make_nonce_fence
 from core.client import SarvamGateway
+from core.gate import INDIC_CONFIDENCE_NOTE, evaluate_dual_gate
 from core.state import AgentMessage, OpsState, TraceEvent
-from core.tools import redact_sensitive_text, scan_all_artifacts
+from core.tools import neutralize_prompt_injection, redact_sensitive_text, scan_all_artifacts
 
 MODEL = "sarvam-prism"
 
@@ -128,10 +129,13 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
 
     redacted_parts: list[str] = []
     total_redactions = 0
+    total_neutralized = 0
     for path in sorted(state.artifacts.keys()):
         rtext, rcount = redact_sensitive_text(state.artifacts[path])
+        ntext, ncount = neutralize_prompt_injection(rtext)
         total_redactions += rcount
-        redacted_parts.append(f"=== FILE: {path} ===\n{rtext}")
+        total_neutralized += ncount
+        redacted_parts.append(f"=== FILE: {path} ===\n{ntext}")
 
     joined_configs = "\n\n".join(redacted_parts)
     fenced_configs, _ = make_nonce_fence(joined_configs)
@@ -141,31 +145,21 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
         f"Redacted artifacts (untrusted data):\n{fenced_configs}"
     )
 
-    resp = gateway.decide(
+    verdict = evaluate_dual_gate(
         state_payload=prism_state[:24000],
-        questions=AUDITOR_QUESTIONS,
-        model=MODEL,
-        agent="auditor",
-        ops_state=state,
-    )
-
-    answers = resp.answers
-    secret_risk = float(getattr(answers["secret_or_iam_risk"], "noul", 0.0))
-    cost_risk = float(getattr(answers["cost_waste_risk"], "noul", 0.0))
-    rel_ans = answers["release_decision"]
-    rel_choice = str(getattr(rel_ans, "choice", "HUMAN_REVIEW"))
-    rel_probs = {str(k): float(v) for k, v in (getattr(rel_ans, "probabilities", {}) or {}).items()}
-    sev_score = float(getattr(answers["security_severity"], "score", 2.0))
-
-    decision, reasons = compute_hybrid_gate(
         findings=findings,
-        language=state.language,
-        release_choice=rel_choice,
-        release_probs=rel_probs,
-        secret_or_iam_risk=secret_risk,
-        cost_waste_risk=cost_risk,
-        security_severity=sev_score,
+        gateway=gateway,
+        ops_state=state,
+        threshold=0.90,
+        blast_radius_context=f"{state.user_goal} {state.cloud_target}",
     )
+    decision = str(verdict["decision"])
+    reasons = list(verdict["reasons"])
+    prism_raw = verdict["prism"]
+    secret_risk = float(prism_raw.get("secret_or_iam_risk", 0.0))
+    cost_risk = float(prism_raw.get("cost_waste_risk", 0.0))
+    rel_probs = dict(prism_raw.get("release_probabilities", {}))
+    sev_score = float(prism_raw.get("security_severity", 2.0))
 
     critical_count = sum(1 for f in findings if f.get("severity") == "CRITICAL")
     high_count = sum(1 for f in findings if f.get("severity") == "HIGH")
@@ -174,23 +168,24 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
         "round": state.remediation_round,
         "decision": decision,
         "reasons": reasons,
+        "escalation_reasons": verdict.get("escalation_reasons", []),
+        "models_agree": verdict.get("models_agree", True),
+        "injection_detected": verdict.get("injection_detected", False),
+        "blast_radius_high": verdict.get("blast_radius_high", False),
+        "indic_confidence_note": INDIC_CONFIDENCE_NOTE,
         "critical_count": critical_count,
         "high_count": high_count,
         "total_findings": len(findings),
         "artifact_hash": hash_artifacts(state.artifacts),
-        "prism_raw": {
-            "release_choice": rel_choice,
-            "release_probabilities": rel_probs,
-            "secret_or_iam_risk": secret_risk,
-            "cost_waste_risk": cost_risk,
-            "security_severity": sev_score,
-        },
+        "prism_raw": prism_raw,
+        "clef_raw": verdict.get("clef"),
     }
     state.gate_history.append(gate_record)
 
     note = (
         f"decision={decision} (CRIT={critical_count}, HIGH={high_count}, "
-        f"total={len(findings)}, raw_secret={secret_risk:.2f}, raw_sev={sev_score:.2f})"
+        f"total={len(findings)}, raw_secret={secret_risk:.2f}, raw_sev={sev_score:.2f}, "
+        f"agree={verdict.get('models_agree', True)}, neutralized={total_neutralized})"
     )
     ev = TraceEvent(
         step=step,

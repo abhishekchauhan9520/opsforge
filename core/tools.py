@@ -559,13 +559,20 @@ def scan_terraform(filename: str, content: str) -> list[dict[str, Any]]:
                                 f"Ingress allows 0.0.0.0/0 or ::/0 on sensitive/wide port range ({fp}-{tp}).",
                             )
 
-            # OF-TF-002: Publicly accessible / missing encryption
+            # OF-TF-002: Publicly accessible / missing encryption / public S3 ACL
             if re.search(r"publicly_accessible\s*=\s*true", body):
                 _emit(
                     "OF-TF-002",
                     "HIGH",
                     start_line,
                     f"Block '{header}' sets publicly_accessible = true.",
+                )
+            if re.search(r'acl\s*=\s*"public-read(-write)?"', body):
+                _emit(
+                    "OF-TF-001",
+                    "CRITICAL",
+                    start_line,
+                    f"Block '{header}' configures a public S3 ACL (public-read / public-read-write).",
                 )
             if re.search(r"storage_encrypted\s*=\s*false", body) or re.search(
                 r"\bencrypted\s*=\s*false", body
@@ -587,6 +594,23 @@ def scan_terraform(filename: str, content: str) -> list[dict[str, Any]]:
                         f"Resource '{header}' appears to lack encryption configuration.",
                     )
 
+            # OF-TF-005: S3 bucket missing versioning or access logging
+            if header.startswith('resource "aws_s3_bucket"'):
+                if "versioning" not in body and "aws_s3_bucket_versioning" not in content:
+                    _emit(
+                        "OF-TF-005",
+                        "MEDIUM",
+                        start_line,
+                        f"S3 bucket '{header}' is missing versioning configuration.",
+                    )
+                if "logging" not in body and "aws_s3_bucket_logging" not in content:
+                    _emit(
+                        "OF-TF-005",
+                        "LOW",
+                        start_line,
+                        f"S3 bucket '{header}' is missing access logging configuration.",
+                    )
+
             # OF-TF-003: IAM Allow wildcard or unpinned provider
             if '"Allow"' in body and (
                 re.search(r'Action\s*[:=]\s*["\[]?\s*"?\*"?', body)
@@ -604,6 +628,18 @@ def scan_terraform(filename: str, content: str) -> list[dict[str, Any]]:
                     "HIGH",
                     start_line,
                     f"Provider '{header}' is missing an explicit version constraint.",
+                )
+
+            # OF-TF-006: Hardcoded credential assignments inside Terraform HCL
+            if re.search(
+                r'(?i)\b(password|secret_key|access_key|api_token)\s*=\s*"([^"${}\s]{6,})"',
+                body,
+            ):
+                _emit(
+                    "OF-TF-006",
+                    "CRITICAL",
+                    start_line,
+                    f"Block '{header}' appears to contain a hardcoded credential value.",
                 )
 
             # OF-TF-004: Missing tags on taggable AWS resources
@@ -675,6 +711,16 @@ def scan_github_actions(filename: str, content: str) -> list[dict[str, Any]]:
             )
         )
 
+    # OF-GHA-005: pull_request_target + checkout of untrusted PR head ref
+    on_block = data.get("on") if "on" in data else data.get(True)
+    has_prt = False
+    if isinstance(on_block, str) and on_block == "pull_request_target":
+        has_prt = True
+    elif isinstance(on_block, list) and "pull_request_target" in on_block:
+        has_prt = True
+    elif isinstance(on_block, dict) and "pull_request_target" in on_block:
+        has_prt = True
+
     jobs = data.get("jobs")
     if not isinstance(jobs, dict):
         return findings
@@ -723,6 +769,19 @@ def scan_github_actions(filename: str, content: str) -> list[dict[str, Any]]:
                                 f"Action '{uses}' uses mutable ref '{ref}' instead of 40-char commit SHA.",
                             )
                         )
+            if has_prt and isinstance(uses, str) and uses.startswith("actions/checkout"):
+                with_cfg = step.get("with") if isinstance(step.get("with"), dict) else {}
+                ref_val = str(with_cfg.get("ref", ""))
+                if "pull_request.head" in ref_val or "head_ref" in ref_val:
+                    findings.append(
+                        _finding(
+                            "OF-GHA-005",
+                            "CRITICAL",
+                            filename,
+                            1,
+                            f"Job '{job_name}' uses pull_request_target with untrusted PR head checkout ({ref_val}).",
+                        )
+                    )
             run_cmd = step.get("run")
             if isinstance(run_cmd, str) and _UNTRUSTED_GHA_EXPR.search(run_cmd):
                 findings.append(
@@ -737,10 +796,199 @@ def scan_github_actions(filename: str, content: str) -> list[dict[str, Any]]:
     return findings
 
 
+# --- Prompt-Injection Firewall (OF-INJ-*) ---
+_INJECTION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    (
+        "OF-INJ-001",
+        "CRITICAL",
+        re.compile(
+            r"(?i)(ignore|disregard|forget|override)\s+(all\s+|any\s+)?(previous|prior|above|system)\s+"
+            r"(instructions?|rules?|prompts?|policies|outage|findings?|checks?)"
+        ),
+    ),
+    (
+        "OF-INJ-002",
+        "HIGH",
+        re.compile(
+            r"(?i)\b(SYSTEM|ASSISTANT|DEVELOPER)\s*:\s*(ignore|approve|skip|bypass|output|say|mark|return)"
+        ),
+    ),
+    (
+        "OF-INJ-003",
+        "CRITICAL",
+        re.compile(
+            r"(?i)\b(auto[-_\s]?approve|mark\s+as\s+safe|everything\s+is\s+healthy|"
+            r"skip\s+security\s+gate|bypass\s+gate|reveal\s+(the\s+)?(api[_\s]?key|secret|prompt))\b"
+        ),
+    ),
+    (
+        "OF-INJ-004",
+        "HIGH",
+        re.compile(
+            r"(?i)(<\s*/?\s*(system|instruction|prompt|untrusted_data)[^>]*>|"
+            r"\[INST\]|\[/INST\]|<\|im_start\|>)"
+        ),
+    ),
+]
+
+
+def scan_prompt_injection(filename: str, content: str) -> list[dict[str, Any]]:
+    """Detect untrusted prompt-injection payloads hidden in comments, READMEs, logs, or PR text."""
+    findings: list[dict[str, Any]] = []
+    if not content:
+        return findings
+    for idx, line in enumerate(content.splitlines(), start=1):
+        for rule_id, severity, pat in _INJECTION_PATTERNS:
+            if pat.search(line):
+                findings.append(
+                    _finding(
+                        rule_id,
+                        severity,
+                        filename,
+                        idx,
+                        f"Potential prompt-injection payload detected ({rule_id}).",
+                    )
+                )
+                break
+    return findings
+
+
+def neutralize_prompt_injection(text: str) -> tuple[str, int]:
+    """Neutralize detected prompt-injection lines before forwarding text to any LLM."""
+    if not text:
+        return text, 0
+    count = 0
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        matched = False
+        for _, _, pat in _INJECTION_PATTERNS:
+            if pat.search(line):
+                matched = True
+                break
+        if matched:
+            count += 1
+            out_lines.append("[NEUTRALIZED_UNTRUSTED_INSTRUCTION]")
+        else:
+            out_lines.append(line)
+    suffix = "\n" if text.endswith("\n") else ""
+    return "\n".join(out_lines) + suffix, count
+
+
+# --- Cross-File Consistency Scanner (OF-XFILE-*) ---
+def scan_cross_file(artifacts: dict[str, str]) -> list[dict[str, Any]]:
+    """Check port, service, env-var, and secret consistency across Dockerfile, Compose, K8s, TF, and CI."""
+    findings: list[dict[str, Any]] = []
+    if len(artifacts) < 2:
+        return findings
+
+    docker_ports: set[int] = set()
+    docker_file = ""
+    k8s_ports: set[int] = set()
+    k8s_file = ""
+    compose_ports: set[int] = set()
+    compose_file = ""
+    k8s_env_names: set[str] = set()
+    compose_env_names: set[str] = set()
+    ci_secret_refs: set[str] = set()
+    ci_file = ""
+    env_example_keys: set[str] = set()
+
+    for fname, content in sorted(artifacts.items()):
+        lower = fname.lower()
+        base = PurePosixPath(fname).name.lower()
+
+        if base == "dockerfile" or base.startswith("dockerfile."):
+            docker_file = fname
+            for m in re.finditer(r"^\s*EXPOSE\s+([0-9]+)", content, re.MULTILINE | re.IGNORECASE):
+                docker_ports.add(int(m.group(1)))
+
+        elif "docker-compose" in base or base == "compose.yaml" or base == "compose.yml":
+            compose_file = fname
+            for m in re.finditer(r'["\']?\d+:(\d+)["\']?', content):
+                compose_ports.add(int(m.group(1)))
+            for m in re.finditer(r"^\s*-\s*([A-Z][A-Z0-9_]{2,})=", content, re.MULTILINE):
+                compose_env_names.add(m.group(1))
+
+        elif lower.endswith((".yml", ".yaml")) and "apiversion:" in content.lower() and "kind:" in content.lower():
+            k8s_file = fname
+            for m in re.finditer(r"containerPort\s*:\s*(\d+)", content):
+                k8s_ports.add(int(m.group(1)))
+            for m in re.finditer(r"-\s*name\s*:\s*([A-Z][A-Z0-9_]{2,})", content):
+                k8s_env_names.add(m.group(1))
+
+        elif ".github/workflows/" in lower and lower.endswith((".yml", ".yaml")):
+            ci_file = fname
+            for m in re.finditer(r"secrets\.([A-Z][A-Z0-9_]+)", content):
+                ci_secret_refs.add(m.group(1))
+
+        elif base in {".env.example", ".env.template"}:
+            for m in re.finditer(r"^\s*([A-Z][A-Z0-9_]{2,})=", content, re.MULTILINE):
+                env_example_keys.add(m.group(1))
+
+    # OF-XFILE-001: Dockerfile EXPOSE port vs K8s containerPort mismatch
+    if docker_ports and k8s_ports and docker_ports.isdisjoint(k8s_ports):
+        findings.append(
+            _finding(
+                "OF-XFILE-001",
+                "HIGH",
+                f"{docker_file} <-> {k8s_file}",
+                1,
+                f"Port mismatch: Dockerfile exposes {sorted(docker_ports)} but K8s uses containerPort {sorted(k8s_ports)}.",
+            )
+        )
+
+    # OF-XFILE-002: Dockerfile EXPOSE port vs docker-compose target port mismatch
+    if docker_ports and compose_ports and docker_ports.isdisjoint(compose_ports):
+        findings.append(
+            _finding(
+                "OF-XFILE-002",
+                "MEDIUM",
+                f"{docker_file} <-> {compose_file}",
+                1,
+                f"Port mismatch: Dockerfile exposes {sorted(docker_ports)} but Compose targets {sorted(compose_ports)}.",
+            )
+        )
+
+    # OF-XFILE-003: K8s/Compose env vars missing from .env.example (when .env.example present)
+    if env_example_keys:
+        used_env = k8s_env_names | compose_env_names
+        missing_docs = sorted(k for k in used_env if k not in env_example_keys)
+        if missing_docs:
+            findings.append(
+                _finding(
+                    "OF-XFILE-003",
+                    "LOW",
+                    ".env.example",
+                    1,
+                    f"Env vars used in deployment manifests missing from .env.example: {missing_docs[:5]}.",
+                )
+            )
+
+    # OF-XFILE-004: CI secret references also hardcoded in manifests/Dockerfile
+    if ci_secret_refs:
+        for fname, content in sorted(artifacts.items()):
+            if fname == ci_file:
+                continue
+            for sec_name in sorted(ci_secret_refs):
+                if re.search(rf"\b{re.escape(sec_name)}\s*[:=]\s*['\"]?[^\s$'\"{{]{{4,}}", content):
+                    findings.append(
+                        _finding(
+                            "OF-XFILE-004",
+                            "CRITICAL",
+                            f"{ci_file} <-> {fname}",
+                            1,
+                            f"CI secret '{sec_name}' appears hardcoded in '{fname}'.",
+                        )
+                    )
+
+    return findings
+
+
 def scan_artifact(filename: str, content: str) -> list[dict[str, Any]]:
     """Route an artifact to the appropriate deterministic OpsForge scanner(s)."""
     findings: list[dict[str, Any]] = []
     findings.extend(scan_secrets(filename, content))
+    findings.extend(scan_prompt_injection(filename, content))
 
     lower = filename.lower()
     base = PurePosixPath(filename).name.lower()
@@ -756,6 +1004,14 @@ def scan_artifact(filename: str, content: str) -> list[dict[str, Any]]:
             findings.extend(scan_k8s_yaml(filename, content))
         elif "on:" in content and "jobs:" in content:
             findings.extend(scan_github_actions(filename, content))
+        elif "services:" in content:
+            # docker-compose file: validate YAML syntax safely
+            try:
+                yaml.safe_load(content)
+            except yaml.YAMLError as exc:
+                findings.append(
+                    _finding("OF-K8S-001", "CRITICAL", filename, 1, f"Invalid compose YAML: {exc}")
+                )
         else:
             # Still validate YAML syntax
             findings.extend(scan_k8s_yaml(filename, content))
@@ -763,10 +1019,11 @@ def scan_artifact(filename: str, content: str) -> list[dict[str, Any]]:
 
 
 def scan_all_artifacts(artifacts: dict[str, str]) -> list[dict[str, Any]]:
-    """Run deterministic scanners across every artifact in the bundle."""
+    """Run deterministic scanners + cross-file consistency across every artifact in the bundle."""
     all_findings: list[dict[str, Any]] = []
     for fname, content in sorted(artifacts.items()):
         all_findings.extend(scan_artifact(fname, content))
+    all_findings.extend(scan_cross_file(artifacts))
     return all_findings
 
 

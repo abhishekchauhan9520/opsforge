@@ -15,6 +15,7 @@ from core.tools import (
     dispatch_tool,
     extract_error_lines,
     get_tool_schemas,
+    neutralize_prompt_injection,
     redact_sensitive_text,
     trim_log_for_prism,
 )
@@ -89,7 +90,8 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
     state.worker_steps += 1
 
     redacted_log, redactions = redact_sensitive_text(state.raw_input)
-    capped_log = redacted_log[:MAX_DEBUGGER_CHARS]
+    safe_log, neutralized = neutralize_prompt_injection(redacted_log)
+    capped_log = safe_log[:MAX_DEBUGGER_CHARS]
     error_preview = extract_error_lines(capped_log, max_lines=30)
     fenced_log, fence_tag = make_nonce_fence(capped_log)
 
@@ -201,7 +203,7 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
     state.rca = rca
     note = (
         f"model={model_used} fence={fence_tag} redactions={redactions} "
-        f"recalled={len(recalled)} resource={rca['affected_resource']}"
+        f"neutralized={neutralized} recalled={len(recalled)} resource={rca['affected_resource']}"
     )
     ev = TraceEvent(
         step=step,

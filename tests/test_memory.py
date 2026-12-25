@@ -7,7 +7,17 @@ import math
 from pathlib import Path
 from unittest.mock import MagicMock
 
-from core.memory import IncidentMemory, cosine_similarity, keyword_overlap_score
+from core.memory import (
+    DOC_PREFIX_TEMPLATE,
+    MAX_EMBED_WORDS,
+    QUERY_PREFIX,
+    IncidentMemory,
+    cosine_similarity,
+    format_document_for_embedding,
+    format_query_for_embedding,
+    keyword_overlap_score,
+    truncate_for_embedding,
+)
 
 
 def test_cosine_similarity_math() -> None:
@@ -90,6 +100,22 @@ def test_embedding_similarity_and_index_caching(tmp_path: Path) -> None:
     hits2 = mem.find_similar("DNS lookup timeout", gateway=gw2, top_k=1, min_score=0.55)
     assert gw2.embed.call_count == 1
     assert hits2[0]["mission_id"] == "m_dns"
+
+    # Assert exact embeddinggemma-2 task prefixes were used on both document indexing and query
+    doc_call_texts = gw.embed.call_args_list[0].kwargs["texts"]
+    assert doc_call_texts[0].startswith(DOC_PREFIX_TEMPLATE.format(title="m_dns"))
+    assert doc_call_texts[1].startswith(DOC_PREFIX_TEMPLATE.format(title="m_oom"))
+    query_call_texts = gw.embed.call_args_list[1].kwargs["texts"]
+    assert query_call_texts[0].startswith(QUERY_PREFIX)
+
+
+def test_embedding_prefixes_and_word_truncation() -> None:
+    assert format_query_for_embedding("OOMKilled").startswith("task: search result | query: ")
+    assert format_document_for_embedding("hello", title="m1") == "title: m1 | text: hello"
+    assert format_document_for_embedding("hello") == "title: none | text: hello"
+    huge = " ".join(f"w{i}" for i in range(MAX_EMBED_WORDS + 500))
+    truncated = truncate_for_embedding(huge)
+    assert len(truncated.split()) == MAX_EMBED_WORDS
 
 
 def test_keyword_overlap_score_bounds() -> None:

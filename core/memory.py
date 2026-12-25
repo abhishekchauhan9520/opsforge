@@ -12,6 +12,10 @@ from core.state import OpsState
 from core.tools import redact_sensitive_text
 
 INDEX_FILENAME = "memory_index.json"
+MAX_EMBED_WORDS = 5000  # Well below the ~6,500-word / 8,192-token pre-estimation limit.
+QUERY_PREFIX = "task: search result | query: "
+DOC_PREFIX_TEMPLATE = "title: {title} | text: "
+
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "was", "were",
     "are", "has", "have", "had", "not", "but", "our", "you", "your", "can",
@@ -51,6 +55,32 @@ def keyword_overlap_score(query: str, candidate: str) -> float:
     overlap = len(q_tokens & c_tokens)
     denom = math.sqrt(len(q_tokens) * len(c_tokens))
     return overlap / denom if denom > 0 else 0.0
+
+
+def truncate_for_embedding(text: str, max_words: int = MAX_EMBED_WORDS) -> str:
+    """Safely truncate text below the embeddinggemma-2 ~6,500-word pre-tokenization cap."""
+    words = text.split()
+    if len(words) <= max_words:
+        return text.strip()
+    return " ".join(words[:max_words])
+
+
+def format_query_for_embedding(query_text: str) -> str:
+    """Apply required embeddinggemma-2 retrieval query task prefix."""
+    body = truncate_for_embedding(query_text)
+    if body.startswith(QUERY_PREFIX):
+        return body
+    return f"{QUERY_PREFIX}{body}"
+
+
+def format_document_for_embedding(text: str, title: str = "none") -> str:
+    """Apply required embeddinggemma-2 document indexing prefix."""
+    clean_title = (title or "none").strip() or "none"
+    body = truncate_for_embedding(text)
+    prefix = DOC_PREFIX_TEMPLATE.format(title=clean_title)
+    if body.startswith("title: ") and " | text: " in body[:80]:
+        return body
+    return f"{prefix}{body}"
 
 
 def _build_summary_text(record: dict[str, Any]) -> str:
@@ -191,7 +221,10 @@ class IncidentMemory:
             index = self._load_index()
             missing = [r for r in records if r["mission_id"] not in index]
             if missing:
-                texts_to_embed = [r["summary_text"] for r in missing]
+                texts_to_embed = [
+                    format_document_for_embedding(r["summary_text"], title=r["mission_id"])
+                    for r in missing
+                ]
                 new_vecs = gateway.embed(
                     texts=texts_to_embed,
                     model="embeddinggemma-2",
@@ -205,8 +238,9 @@ class IncidentMemory:
 
             # Only proceed with vector scoring if every candidate has an embedding
             if all(r["mission_id"] in index for r in records):
+                prefixed_query = format_query_for_embedding(red_query)
                 q_vecs = gateway.embed(
-                    texts=[red_query[:4000]],
+                    texts=[prefixed_query],
                     model="embeddinggemma-2",
                     agent="memory",
                     state=state,

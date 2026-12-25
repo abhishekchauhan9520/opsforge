@@ -321,11 +321,49 @@ class SarvamGateway:
         model: str = "sarvam-prism",
         agent: str = "supervisor",
         ops_state: OpsState | None = None,
+        images: list[str] | None = None,
     ) -> Any:
-        """Call Sarvam native client.decisions.create (System One / Sarvam Prism)."""
+        """Call Sarvam native client.decisions.create (sarvam-prism or clef on /v2/systemone).
+
+        Enforces:
+        - Never pass images to sarvam-prism (text-only).
+        - For clef, accept base64 data:image/...;base64,... URIs only (never remote URLs).
+        - Conservative <32,768 token pre-check per question before sending.
+        """
+        if images:
+            if model == "sarvam-prism":
+                raise ValueError("sarvam-prism is text-only; never pass images to sarvam-prism.")
+            for img_uri in images:
+                if not isinstance(img_uri, str) or not img_uri.startswith("data:image/") or ";base64," not in img_uri:
+                    raise ValueError(
+                        "clef images must be base64 data URIs (data:image/...;base64,...), never remote URLs."
+                    )
+
+        # Conservative <32,768 token pre-check per question (worst-case ~1 token per 3 chars).
+        state_str = state_payload if isinstance(state_payload, str) else str(state_payload)
+        state_est = max(len(state_str) // 3, int(len(state_str.split()) * 1.35))
+        for q_id, q_def in questions.items():
+            q_str = str(q_def)
+            q_est = state_est + max(len(q_str) // 3, int(len(q_str.split()) * 1.35))
+            if q_est > 32_768:
+                raise ValueError(
+                    f"Decision question {q_id!r} exceeds conservative 32,768-token limit (est={q_est})."
+                )
+
+        req_options: dict[str, Any] | None = None
+        if images and model == "clef":
+            req_options = {"additional_body_parameters": {"images": list(images)}}
+
         t0 = time.perf_counter()
         resp = self._call_with_retry(
             lambda: self._sarvam.decisions.create(
+                model=model,
+                state=state_payload,
+                questions=questions,
+                request_options=req_options,
+            )
+            if req_options is not None
+            else self._sarvam.decisions.create(
                 model=model,
                 state=state_payload,
                 questions=questions,

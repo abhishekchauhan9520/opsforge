@@ -12,10 +12,19 @@ from typing import Any
 import streamlit as st
 from dotenv import load_dotenv
 
+from core.bundle import build_pr_bundle_zip
 from core.client import SarvamGateway
+from core.gate import INDIC_CONFIDENCE_NOTE
+from core.github_loader import fetch_public_github_repo
 from core.orchestrator import iter_mission
 from core.state import OpsState, TraceEvent
 from core.tools import scan_all_artifacts
+from core.voice import (
+    VERIFIED_BULBUL_V4_SPEAKERS,
+    dictate_postmortem_note,
+    synthesize_p0_briefing,
+    transcribe_voice_command,
+)
 from samples import FULL_ARCHITECT_SPEC, build_state_from_preset
 
 st.set_page_config(page_title="OpsForge", page_icon="🛠️", layout="wide")
@@ -77,6 +86,7 @@ PRESET_LABELS = [
     "Preset B — K8s OOMKilled / CrashLoopBackOff Log",
     "Preset C — Terraform SG + GitHub Actions",
     "Full Architect (Plain-English Spec)",
+    "Public GitHub Repo URL",
     "Custom Input",
 ]
 
@@ -244,11 +254,62 @@ def main() -> None:
         preset_label = st.selectbox("Preset", PRESET_LABELS, index=0)
         custom_goal = ""
         custom_input = ""
-        if preset_label == "Custom Input":
+        github_url = ""
+        if preset_label == "Public GitHub Repo URL":
+            github_url = st.text_input(
+                "GitHub Repo URL",
+                placeholder="https://github.com/owner/repo",
+            )
+            custom_goal = st.text_input(
+                "Mission Goal",
+                value="Audit the loaded public repository for security, CI, and cross-file issues.",
+            )
+        elif preset_label == "Custom Input":
             custom_goal = st.text_input("Mission Goal", value="Diagnose incident logs and produce an SRE runbook.")
             custom_input = st.text_area("Logs / Configs / Context", height=160, placeholder="Paste logs or configs...")
 
+        voice_cmd_text = ""
+        with st.expander("🎙️ Voice Command Plane (saaras:v4 / dictate)", expanded=False):
+            st.caption("Zero-trust: voice commands NEVER bypass the Prism+Clef dual gate.")
+            voice_mode = st.radio(
+                "Voice Mode",
+                ["Command (saaras:v4 codemix)", "Post-Mortem Note (dictate-v1)"],
+                index=0,
+            )
+            audio_clip = st.audio_input("Record command or note (≤30s)") if hasattr(st, "audio_input") else None
+            if audio_clip is not None and api_key:
+                if st.button("Transcribe Voice Input", use_container_width=True):
+                    try:
+                        gw_v = SarvamGateway(api_key=api_key)
+                        raw_audio = audio_clip.getvalue()
+                        if voice_mode.startswith("Command"):
+                            res = transcribe_voice_command(
+                                raw_audio,
+                                gw_v._sarvam,
+                                mode="codemix",
+                                include_word_timestamps=True,
+                            )
+                            voice_cmd_text = res["transcript"]
+                            st.session_state["last_voice_transcript"] = voice_cmd_text
+                            st.success(f"saaras:v4: {voice_cmd_text}")
+                        else:
+                            res = dictate_postmortem_note(
+                                raw_audio,
+                                gw_v._sarvam,
+                                language_code="hi-IN" if st.session_state.get("ops_lang") == "Hinglish" else "en-IN",
+                            )
+                            st.session_state["last_voice_transcript"] = res["text"]
+                            if res.get("degraded"):
+                                st.warning(f"Dictate degraded ({res['degraded']}); showing raw transcript.")
+                            st.success(res["text"])
+                    except Exception as exc:
+                        st.error(f"Voice processing failed: {exc}")
+            if st.session_state.get("last_voice_transcript"):
+                voice_cmd_text = str(st.session_state["last_voice_transcript"])
+                st.text_input("Captured Voice Text", value=voice_cmd_text, disabled=True)
+
         language = st.radio("Output Language", ["English", "Hinglish"], horizontal=True)
+        st.session_state["ops_lang"] = language
         cloud_target = st.selectbox("Cloud Target", ["AWS", "GCP", "Azure", "K8s"], index=0)
 
         st.subheader("Guardrails")
@@ -276,9 +337,27 @@ def main() -> None:
         if not api_key:
             st.error("SARVAM_API_KEY is missing. Add it to .env or Streamlit Community Cloud Secrets.")
         else:
-            state = _build_initial_state(
-                preset_label, language, cloud_target, max_inr, max_rounds, custom_goal, custom_input
-            )
+            if preset_label == "Public GitHub Repo URL":
+                try:
+                    loaded_artifacts = fetch_public_github_repo(github_url)
+                except Exception as exc:
+                    st.error(f"Failed to load public GitHub repo: {exc}")
+                    loaded_artifacts = None
+                if loaded_artifacts is not None:
+                    state = OpsState(
+                        user_goal=custom_goal.strip() or "Audit public GitHub repository.",
+                        language=language,
+                        cloud_target=cloud_target,
+                        artifacts=loaded_artifacts,
+                        max_inr=float(max_inr),
+                        max_remediation_rounds=int(max_rounds),
+                    )
+            else:
+                state = _build_initial_state(
+                    preset_label, language, cloud_target, max_inr, max_rounds, custom_goal, custom_input
+                )
+            if state is None:
+                st.stop()
             st.session_state.ops_state = state
             st.session_state.ops_status = "Running"
             _render_kpi_strip(kpi_placeholder, state, "Running")
@@ -342,6 +421,17 @@ def main() -> None:
                 )
                 st.json(after.get("prism_raw", {}))
 
+            st.info(INDIC_CONFIDENCE_NOTE)
+            if after.get("clef_raw") is not None:
+                st.markdown(
+                    f"**Dual-Model Consensus (`sarvam-prism` + `clef`):** "
+                    f"Models Agree = `{after.get('models_agree', True)}` | "
+                    f"Injection Fired = `{after.get('injection_detected', False)}` | "
+                    f"High Blast Radius = `{after.get('blast_radius_high', False)}`"
+                )
+                with st.expander("Clef Secondary Model Raw Probabilities"):
+                    st.json(after.get("clef_raw", {}))
+
             st.divider()
             findings = state.static_findings or scan_all_artifacts(state.artifacts)
             sev_filter = st.multiselect(
@@ -373,7 +463,7 @@ def main() -> None:
             st.markdown(f"### Final Artifact — `{selected}`")
             st.code(state.artifacts[selected])
 
-            col_dl1, col_dl2 = st.columns(2)
+            col_dl1, col_dl2, col_dl3 = st.columns(3)
             col_dl1.download_button(
                 label=f"Download {Path(selected).name}",
                 data=state.artifacts[selected].encode("utf-8"),
@@ -382,9 +472,16 @@ def main() -> None:
                 use_container_width=True,
             )
             col_dl2.download_button(
-                label="Download Full Bundle (.zip)",
+                label="Download Artifacts (.zip)",
                 data=_build_zip_bytes(state.artifacts),
                 file_name=f"{state.mission_id}_artifacts.zip",
+                mime="application/zip",
+                use_container_width=True,
+            )
+            col_dl3.download_button(
+                label="Download PR Bundle (.zip)",
+                data=build_pr_bundle_zip(state),
+                file_name=f"{state.mission_id}_pr_bundle.zip",
                 mime="application/zip",
                 use_container_width=True,
             )
@@ -426,6 +523,27 @@ def main() -> None:
                     file_name=f"{state.mission_id}_runbook.md",
                     mime="text/markdown",
                 )
+                if api_key:
+                    with st.expander("🔊 P0 Audio Briefing (bulbul:v4-flash)", expanded=False):
+                        speaker_choice = st.selectbox(
+                            "Verified v4 Persona Speaker",
+                            sorted(VERIFIED_BULBUL_V4_SPEAKERS),
+                            index=sorted(VERIFIED_BULBUL_V4_SPEAKERS).index("shubh_enhi_ads"),
+                        )
+                        if st.button("Generate P0 Audio Briefing"):
+                            try:
+                                gw_tts = SarvamGateway(api_key=api_key)
+                                lang_code = "hi-IN" if state.language.lower() == "hinglish" else "en-IN"
+                                wav_bytes = synthesize_p0_briefing(
+                                    state.runbook[:2000],
+                                    gw_tts._sarvam,
+                                    language_code=lang_code,
+                                    speaker=speaker_choice,
+                                    enable_preprocessing=True,
+                                )
+                                st.audio(wav_bytes, format="audio/wav")
+                            except Exception as exc:
+                                st.error(f"Audio briefing failed: {exc}")
             elif not state.rca:
                 st.info("No RCA or runbook generated yet.")
 
