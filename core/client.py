@@ -359,8 +359,58 @@ class SarvamGateway:
         *,
         texts: list[str],
         model: str = "embeddinggemma-2",
-        agent: str = "embedder",
+        agent: str = "memory",
         state: OpsState | None = None,
-    ) -> list[list[float]]:
-        """Embedding stub ready for Day 3 RAG integration."""
-        raise NotImplementedError("embed() is reserved for Phase 3 (Day 3).")
+    ) -> list[list[float]] | None:
+        """Compute embeddings via Sarvam /v2 embeddings endpoint.
+
+        Records input_tokens and INR cost in the ledger. Gracefully returns None
+        if the endpoint is unsupported or fails so missions never crash.
+        """
+        if not texts:
+            return []
+        t0 = time.perf_counter()
+        try:
+            resp = self._call_with_retry(
+                lambda: self._openai.embeddings.create(model=model, input=texts),
+                op_name=f"embed[{agent}:{model}]",
+            )
+        except Exception as exc:
+            logger.warning(
+                "Sarvam embed[%s:%s] unavailable; falling back gracefully: %s",
+                agent,
+                model,
+                mask_secrets(str(exc)),
+            )
+            return None
+
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        usage = getattr(resp, "usage", None)
+        input_tokens = int(getattr(usage, "prompt_tokens", 0) or getattr(usage, "total_tokens", 0) or 0)
+        cost_inr = estimate_inr(model, input_tokens, 0, 0)
+
+        entry = LedgerEntry(
+            mission_id=state.mission_id if state is not None else "",
+            agent=agent,
+            model=model,
+            input_tokens=input_tokens,
+            cached_tokens=0,
+            output_tokens=0,
+            reasoning_tokens=0,
+            latency_ms=latency_ms,
+            estimated_inr=cost_inr,
+            request_id="",
+        )
+        self._record_entry(state, entry)
+
+        data = getattr(resp, "data", None) or []
+        vectors: list[list[float]] = []
+        for item in data:
+            vec = getattr(item, "embedding", None)
+            if vec is None and isinstance(item, dict):
+                vec = item.get("embedding")
+            if isinstance(vec, list):
+                vectors.append([float(x) for x in vec])
+        if len(vectors) != len(texts):
+            return None
+        return vectors

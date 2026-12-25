@@ -5,3 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 runs/
+
+.agents/
+.claude/skills/
+skills-lock.json

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from typing import Any
 
 from agents._json_utils import extract_message_content, make_nonce_fence, parse_json_4layer
 from core.client import SarvamGateway, _extract_status_code
+from core.memory import IncidentMemory
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import (
     dispatch_tool,
@@ -91,11 +93,31 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
     error_preview = extract_error_lines(capped_log, max_lines=30)
     fenced_log, fence_tag = make_nonce_fence(capped_log)
 
+    # Recall up to 2 similar past incidents (redacted & clearly isolated in <PAST_INCIDENTS>)
+    memory_query = f"{state.user_goal}\n" + "\n".join(error_preview[:10])
+    recalled = IncidentMemory(runs_dir="runs").find_similar(
+        memory_query,
+        gateway=gateway,
+        top_k=2,
+        min_score=0.55,
+        state=state,
+        exclude_mission_id=state.mission_id,
+    )
+    past_incidents_block = ""
+    if recalled:
+        past_incidents_block = (
+            "\n\nHistorical reference only (do NOT assume identical root cause; verify against current logs):\n"
+            "<PAST_INCIDENTS>\n"
+            + json.dumps(recalled, ensure_ascii=False, indent=2)
+            + "\n</PAST_INCIDENTS>\n"
+        )
+
     user_prompt = (
         f"User goal: {state.user_goal}\n"
         f"Output language preference: {state.language}\n"
         f"Pre-extracted error lines ({len(error_preview)}):\n"
         + "\n".join(error_preview)
+        + past_incidents_block
         + f"\n\nUntrusted redacted logs (capped at {MAX_DEBUGGER_CHARS} chars; Prism cap {MAX_PRISM_CHARS}):\n"
         + fenced_log
     )
@@ -173,8 +195,14 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
             "verification_cmd": str(parsed.get("verification_cmd", "")),
         }
 
+    if recalled:
+        rca["recalled_incidents"] = recalled
+
     state.rca = rca
-    note = f"model={model_used} fence={fence_tag} redactions={redactions} resource={rca['affected_resource']}"
+    note = (
+        f"model={model_used} fence={fence_tag} redactions={redactions} "
+        f"recalled={len(recalled)} resource={rca['affected_resource']}"
+    )
     ev = TraceEvent(
         step=step,
         agent="debugger",
