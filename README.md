@@ -73,12 +73,3 @@ streamlit run app.py
 
 ---
 
-## Streamlit Community Cloud Deployment
-
-1. Push the repository to GitHub (`.env` and `runs/` are git-ignored).
-2. Create a new app pointing to `app.py` (Python 3.12).
-3. Add `SARVAM_API_KEY` in **App Settings → Secrets**:
-   ```toml
-   SARVAM_API_KEY = "your_sarvam_api_key"
-   ```
-   `app.py` reads `.env` first for local development and falls back to `st.secrets.get("SARVAM_API_KEY")` on Streamlit Community Cloud.
