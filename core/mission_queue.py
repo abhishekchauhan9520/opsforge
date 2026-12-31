@@ -53,14 +53,25 @@ class MissionQueue:
             db.execute("CREATE INDEX IF NOT EXISTS idx_mission_jobs_org ON mission_jobs(org_id, created_utc)")
 
     def submit(self, mission_id: str, payload: dict[str, Any], org_id: str = LEGACY_ORG_ID) -> dict[str, Any]:
-        with self._lock, sqlite3.connect(self.db_path) as db:
+        with self._lock, sqlite3.connect(self.db_path, timeout=30) as db:
             db.row_factory = sqlite3.Row
-            existing = db.execute("SELECT * FROM mission_jobs WHERE mission_id=?", (mission_id,)).fetchone()
-            now = utc_now_iso()
+            db.execute("PRAGMA busy_timeout=30000")
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM mission_jobs WHERE mission_id=?",
+                (mission_id,),
+            ).fetchone()
             if existing:
                 if str(existing["org_id"]) != org_id:
+                    db.rollback()
                     raise MissionScopeConflict("mission_id is already in use")
-                return dict(existing) | {"payload": json.loads(existing["payload_json"])}
+                result = dict(existing) | {
+                    "payload": json.loads(existing["payload_json"])
+                }
+                db.commit()
+                return result
+
+            now = utc_now_iso()
             db.execute(
                 """
                 INSERT INTO mission_jobs(
@@ -69,6 +80,7 @@ class MissionQueue:
                 """,
                 (mission_id, json.dumps(payload, ensure_ascii=False), now, now, org_id),
             )
+            db.commit()
         return self.get(mission_id, org_id=org_id) or {}
 
     def get(self, mission_id: str, org_id: str | None = None) -> dict[str, Any] | None:
@@ -127,17 +139,30 @@ class MissionQueue:
                 ).fetchone()
             if row is None:
                 return None
-            db.execute(
-                """
-                UPDATE mission_jobs
-                SET status=COALESCE(?, status),
-                    lifecycle_state=COALESCE(?, lifecycle_state),
-                    error=COALESCE(?, error),
-                    updated_utc=?
-                WHERE mission_id=?
-                """,
-                (status, lifecycle_state, error, utc_now_iso(), mission_id),
-            )
+            if org_id is None:
+                db.execute(
+                    """
+                    UPDATE mission_jobs
+                    SET status=COALESCE(?, status),
+                        lifecycle_state=COALESCE(?, lifecycle_state),
+                        error=COALESCE(?, error),
+                        updated_utc=?
+                    WHERE mission_id=?
+                    """,
+                    (status, lifecycle_state, error, utc_now_iso(), mission_id),
+                )
+            else:
+                db.execute(
+                    """
+                    UPDATE mission_jobs
+                    SET status=COALESCE(?, status),
+                        lifecycle_state=COALESCE(?, lifecycle_state),
+                        error=COALESCE(?, error),
+                        updated_utc=?
+                    WHERE mission_id=? AND org_id=?
+                    """,
+                    (status, lifecycle_state, error, utc_now_iso(), mission_id, org_id),
+                )
         return self.get(mission_id, org_id=org_id)
 
     def cancel(self, mission_id: str, org_id: str | None = None) -> dict[str, Any] | None:
