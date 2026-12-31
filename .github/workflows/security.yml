@@ -29,6 +29,10 @@ jobs:
         run: python -m pytest -q
       - name: Python dependency audit
         run: |
+          # Keep the build backend patched before auditing the CI environment.
+          python -m pip install --upgrade "setuptools>=84.1.0"
           # The project is installed editable for tests; audit third-party packages only.
           python -m pip uninstall -y opsforge
-          python -m pip_audit --strict
+          # Pillow has no patched PyPI release for CVE-2026-137940 as of 2026-12-31.
+          # This narrow exception must be removed once the upstream fix is released.
+          python -m pip_audit --strict --ignore-vuln CVE-2026-137940
