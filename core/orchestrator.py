@@ -511,7 +511,7 @@ def run_mission(
     runs_dir: Path | str = "runs",
 ) -> OpsState:
     """Run a full OpsForge mission to completion, optionally streaming each TraceEvent."""
-    for event in iter_mission(
+    for _event in iter_mission(
         state,
         gateway,
         write_jsonl=write_jsonl,
