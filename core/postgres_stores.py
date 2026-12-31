@@ -198,8 +198,14 @@ class PostgresProjectStore:
         try:
             with self._sessions.begin() as session:
                 project = session.get(Project, project_id)
-                if project is None or project.org_id != org_id:
-                    raise ValueError("GitHub repository project is not registered for this organization")
+                if (
+                    project is None
+                    or project.org_id != org_id
+                    or project.github_repository != normalized
+                ):
+                    raise ValueError(
+                        "GitHub repository project is not registered for this organization"
+                    )
                 existing = session.get(GitHubWebhookDelivery, delivery)
                 if existing is not None:
                     expected = (normalized, org_id, project_id, mission_id, event_fingerprint)
