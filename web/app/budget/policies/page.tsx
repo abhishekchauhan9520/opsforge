@@ -39,7 +39,10 @@ export default function BudgetPoliciesPage() {
   }
 
   useEffect(() => {
-    void reload();
+    const frame = window.requestAnimationFrame(() => {
+      void reload();
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   function resetForm() {
