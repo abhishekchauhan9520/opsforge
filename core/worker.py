@@ -48,7 +48,7 @@ def execute_queued_job(job: dict[str, Any], runs_dir: str = "runs") -> dict[str,
     deliberately kept separate so hosted execution can be run by a supervised
     worker with no silent fallback.
     """
-    queue = MissionQueue(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    queue = MissionQueue()
     mission_id = str(job["mission_id"])
     org_id = str(job.get("org_id", "default") or "default")
     payload = job.get("payload", {})
