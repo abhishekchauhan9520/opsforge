@@ -98,8 +98,9 @@ class PostgresMissionQueue:
                 project_id: str | None = None
                 if requested_project:
                     project = session.get(Project, requested_project)
-                    if project is not None and project.org_id == org_id:
-                        project_id = requested_project
+                    if project is None or project.org_id != org_id:
+                        raise ValueError("project does not exist in this organization")
+                    project_id = requested_project
 
                 user_goal = str(payload.get("user_goal", "") or "").strip()
                 if not user_goal:
