@@ -30,7 +30,7 @@ class MissionQueue:
     def __new__(cls, db_path: Path | str | None = None):
         backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
         if cls is MissionQueue and backend == "postgresql":
-            from core.postgres_stores import PostgresMissionQueue
+            from core.mission_queue_postgres import PostgresMissionQueue
 
             return PostgresMissionQueue()
         if backend not in {"sqlite", "postgresql"}:
