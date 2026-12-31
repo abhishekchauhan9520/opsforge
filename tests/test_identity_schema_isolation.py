@@ -117,6 +117,20 @@ def _create_durable_identity_name_tables(db_path: Path) -> None:
             )
             """
         )
+        db.execute(
+            """
+            CREATE TABLE IF NOT EXISTS organization_members (
+                id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (org_id) REFERENCES organizations(id),
+                FOREIGN KEY (user_id) REFERENCES users(id),
+                UNIQUE (org_id, user_id)
+            )
+            """
+        )
 
 
 def _columns(db_path: Path, table_name: str) -> set[str]:
@@ -163,6 +177,21 @@ def test_legacy_identity_tables_are_renamed_without_losing_accounts_or_sessions(
     assert "id" in _columns(db_path, "organizations")
     assert "user_id" not in _columns(db_path, "users")
 
+    # Startup after the Alembic schema is present mirrors the existing identity
+    # rows into durable tenant tables while reusing their original identifiers.
+    store = IdentityStore(db_path)
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(
+            "SELECT id, slug, name FROM organizations WHERE id='org_existing'"
+        ).fetchone() == ("org_existing", "acme", "Acme")
+        assert db.execute(
+            "SELECT id, email FROM users WHERE id='usr_existing'"
+        ).fetchone() == ("usr_existing", "owner@acme.example")
+        assert db.execute(
+            "SELECT org_id, user_id, role FROM organization_members"
+        ).fetchone() == ("org_existing", "usr_existing", "owner")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
     # Authentication still works after the durable schema has been created.
     assert store.authenticate(
         org_slug="acme",
@@ -196,6 +225,46 @@ def test_identity_store_coexists_with_preexisting_durable_tables(tmp_path: Path)
     assert principal.role == "owner"
     assert store.organization_count() == 1
     assert "id" in _columns(db_path, "organizations")
+
+    member_user_id = store.add_member(
+        org_id=principal.org_id,
+        email="viewer@new-tenant.example",
+        role="viewer",
+        password="viewer-password-123",
+    )
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(
+            "SELECT id, email FROM users WHERE id=?",
+            (member_user_id,),
+        ).fetchone() == (member_user_id, "viewer@new-tenant.example")
+        assert db.execute(
+            "SELECT org_id, user_id, role FROM organization_members WHERE user_id=?",
+            (member_user_id,),
+        ).fetchone() == (principal.org_id, member_user_id, "viewer")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_dev_principal_is_mirrored_into_durable_tables(tmp_path: Path) -> None:
+    db_path = tmp_path / "opsforge.db"
+    _create_durable_identity_name_tables(db_path)
+    store = IdentityStore(db_path)
+
+    principal = store.dev_principal()
+
+    with sqlite3.connect(db_path) as db:
+        assert db.execute(
+            "SELECT id, slug FROM organizations WHERE id=?",
+            (principal.org_id,),
+        ).fetchone() == (principal.org_id, principal.org_slug)
+        assert db.execute(
+            "SELECT id, email FROM users WHERE id=?",
+            (principal.user_id,),
+        ).fetchone() == (principal.user_id, principal.email)
+        assert db.execute(
+            "SELECT org_id, user_id, role FROM organization_members WHERE org_id=? AND user_id=?",
+            (principal.org_id, principal.user_id),
+        ).fetchone() == (principal.org_id, principal.user_id, principal.role)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
 def test_legacy_and_new_auth_tables_collision_fails_without_dropping_data(
