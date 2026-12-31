@@ -18,6 +18,7 @@ from core.sqlite_memory import SQLiteMemory
 @pytest.fixture
 def webhook_client(tmp_path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, MissionQueue, SQLiteMemory]:
     database_path = tmp_path / "github-webhook.db"
+    monkeypatch.setenv("OPSFORGE_DB_BACKEND", "sqlite")
     monkeypatch.setenv("OPSFORGE_DB", str(database_path))
     monkeypatch.setenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "webhook-test-secret")
     queue = MissionQueue(database_path)
@@ -161,6 +162,20 @@ def test_successful_workflow_event_is_ignored(webhook_client) -> None:
     assert response.status_code == 202
     assert response.json()["ignored"] is True
     assert response.json()["reason"] == "not_a_completed_workflow_failure"
+    assert queue.list() == []
+
+
+def test_webhook_fails_closed_when_postgresql_backend_is_selected(
+    webhook_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, queue, _store = webhook_client
+    monkeypatch.setenv("OPSFORGE_DB_BACKEND", "postgresql")
+
+    response = _post_event(client, _payload())
+
+    assert response.status_code == 503
+    assert "PostgreSQL project bridge" in response.json()["detail"]
     assert queue.list() == []
 
 
