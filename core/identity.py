@@ -45,6 +45,8 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _SCRYPT_N = 2**14
 _SCRYPT_R = 8
 _SCRYPT_P = 1
+_DURABLE_SYNCED_PATHS: set[str] = set()
+_DURABLE_SYNC_LOCK = threading.Lock()
 
 
 class AuthenticationError(RuntimeError):
@@ -125,7 +127,7 @@ class IdentityStore:
     """SQLite-backed identity store for organization membership and sessions."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else _db_path()
+        self.db_path = (Path(db_path) if db_path is not None else _db_path()).resolve()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
@@ -170,6 +172,210 @@ class IdentityStore:
             )
 
         db.execute(f'ALTER TABLE "{legacy_name}" RENAME TO "{auth_name}"')
+
+    def _sync_durable_identity(
+        self,
+        db: sqlite3.Connection,
+        *,
+        org_id: str | None = None,
+        user_id: str | None = None,
+    ) -> None:
+        """Mirror identity IDs into ORM tenant tables when those tables exist.
+
+        Authentication tables remain authoritative for credentials and
+        membership resolution. Durable tenant rows reuse the same IDs so
+        SQLAlchemy foreign keys never reference an identity-only organization
+        or user. A process-level cache avoids a full reconciliation on every
+        request; every in-process identity mutation performs a targeted sync.
+        """
+        database_key = str(self.db_path)
+        full_sync = org_id is None and user_id is None
+        with _DURABLE_SYNC_LOCK:
+            if full_sync and database_key in _DURABLE_SYNCED_PATHS:
+                return
+
+        organization_columns = self._table_columns(db, "organizations")
+        user_columns = self._table_columns(db, "users")
+        membership_columns = self._table_columns(db, "organization_members")
+        if not (
+            {"id", "slug", "name", "created_at", "updated_at"} <= organization_columns
+            and {"id", "email", "display_name", "password_hash", "created_at", "updated_at"}
+            <= user_columns
+            and {"id", "org_id", "user_id", "role", "created_at"} <= membership_columns
+        ):
+            return
+
+        if org_id is None:
+            organization_rows = db.execute(
+                "SELECT org_id, slug, name, created_utc FROM auth_organizations"
+            ).fetchall()
+        else:
+            organization_rows = db.execute(
+                """
+                SELECT org_id, slug, name, created_utc
+                FROM auth_organizations WHERE org_id=?
+                """,
+                (org_id,),
+            ).fetchall()
+
+        for row in organization_rows:
+            existing = db.execute(
+                "SELECT slug, name FROM organizations WHERE id=?",
+                (str(row["org_id"]),),
+            ).fetchone()
+            if existing is None:
+                db.execute(
+                    """
+                    INSERT INTO organizations(id, slug, name, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["org_id"]),
+                        str(row["slug"]),
+                        str(row["name"]),
+                        str(row["created_utc"]),
+                        str(row["created_utc"]),
+                    ),
+                )
+            elif str(existing["slug"]) != str(row["slug"]) or str(existing["name"]) != str(row["name"]):
+                db.execute(
+                    """
+                    UPDATE organizations
+                    SET slug=?, name=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        str(row["slug"]),
+                        str(row["name"]),
+                        utc_now_iso(),
+                        str(row["org_id"]),
+                    ),
+                )
+
+        if user_id is not None:
+            user_rows = db.execute(
+                """
+                SELECT user_id, email, display_name, password_hash, created_utc
+                FROM auth_users WHERE user_id=?
+                """,
+                (user_id,),
+            ).fetchall()
+        elif org_id is not None:
+            user_rows = db.execute(
+                """
+                SELECT DISTINCT u.user_id, u.email, u.display_name,
+                       u.password_hash, u.created_utc
+                FROM auth_users u
+                JOIN auth_memberships m ON m.user_id=u.user_id
+                WHERE m.org_id=?
+                """,
+                (org_id,),
+            ).fetchall()
+        else:
+            user_rows = db.execute(
+                """
+                SELECT user_id, email, display_name, password_hash, created_utc
+                FROM auth_users
+                """
+            ).fetchall()
+
+        for row in user_rows:
+            existing = db.execute(
+                "SELECT email, display_name, password_hash FROM users WHERE id=?",
+                (str(row["user_id"]),),
+            ).fetchone()
+            if existing is None:
+                db.execute(
+                    """
+                    INSERT INTO users(
+                        id, email, display_name, password_hash, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["user_id"]),
+                        str(row["email"]),
+                        str(row["display_name"]),
+                        str(row["password_hash"]),
+                        str(row["created_utc"]),
+                        str(row["created_utc"]),
+                    ),
+                )
+            elif (
+                str(existing["email"]) != str(row["email"])
+                or str(existing["display_name"]) != str(row["display_name"])
+                or str(existing["password_hash"]) != str(row["password_hash"])
+            ):
+                db.execute(
+                    """
+                    UPDATE users
+                    SET email=?, display_name=?, password_hash=?, updated_at=?
+                    WHERE id=?
+                    """,
+                    (
+                        str(row["email"]),
+                        str(row["display_name"]),
+                        str(row["password_hash"]),
+                        utc_now_iso(),
+                        str(row["user_id"]),
+                    ),
+                )
+
+        membership_sql = """
+            SELECT org_id, user_id, role, created_utc
+            FROM auth_memberships
+        """
+        membership_args: tuple[str, ...] = ()
+        if org_id is not None and user_id is not None:
+            membership_sql += " WHERE org_id=? AND user_id=?"
+            membership_args = (org_id, user_id)
+        elif org_id is not None:
+            membership_sql += " WHERE org_id=?"
+            membership_args = (org_id,)
+        elif user_id is not None:
+            membership_sql += " WHERE user_id=?"
+            membership_args = (user_id,)
+        membership_rows = db.execute(membership_sql, membership_args).fetchall()
+
+        for row in membership_rows:
+            membership_org = str(row["org_id"])
+            membership_user = str(row["user_id"])
+            existing = db.execute(
+                """
+                SELECT id, role FROM organization_members
+                WHERE org_id=? AND user_id=?
+                """,
+                (membership_org, membership_user),
+            ).fetchone()
+            if existing is None:
+                membership_digest = hashlib.sha256(
+                    f"{membership_org}:{membership_user}".encode("utf-8")
+                ).hexdigest()[:24]
+                db.execute(
+                    """
+                    INSERT INTO organization_members(
+                        id, org_id, user_id, role, created_at
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"of_{membership_digest}",
+                        membership_org,
+                        membership_user,
+                        str(row["role"]),
+                        str(row["created_utc"]),
+                    ),
+                )
+            elif str(existing["role"]) != str(row["role"]):
+                db.execute(
+                    """
+                    UPDATE organization_members SET role=?
+                    WHERE org_id=? AND user_id=?
+                    """,
+                    (str(row["role"]), membership_org, membership_user),
+                )
+
+        if full_sync:
+            with _DURABLE_SYNC_LOCK:
+                _DURABLE_SYNCED_PATHS.add(database_key)
 
     def _initialize(self) -> None:
         with self._connect() as db:
@@ -254,6 +460,7 @@ class IdentityStore:
                 db.execute(
                     "CREATE INDEX IF NOT EXISTS idx_sessions_user ON auth_sessions(user_id)"
                 )
+                self._sync_durable_identity(db)
                 db.commit()
             except Exception:
                 db.rollback()
@@ -308,6 +515,7 @@ class IdentityStore:
                 "INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, 'owner', ?)",
                 (org_id, user_id, now),
             )
+            self._sync_durable_identity(db, org_id=org_id, user_id=user_id)
             db.commit()
         return Principal(
             user_id=user_id,
@@ -365,6 +573,7 @@ class IdentityStore:
                 "INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)",
                 (org_id, user_id, role, now),
             )
+            self._sync_durable_identity(db, org_id=org_id, user_id=user_id)
         return Principal(
             user_id=user_id,
             email=email,
@@ -402,6 +611,7 @@ class IdentityStore:
                 """,
                 (org_id, user_id, role, now),
             )
+            self._sync_durable_identity(db, org_id=org_id, user_id=user_id)
         return user_id
 
     # ------------------------------------------------------------------
@@ -545,6 +755,7 @@ class IdentityStore:
                 """,
                 (DEFAULT_DEV_ORG_ID, user_id, role, now),
             )
+            self._sync_durable_identity(db, org_id=DEFAULT_DEV_ORG_ID, user_id=user_id)
         return Principal(
             user_id=user_id,
             email="dev@opsforge.local",
