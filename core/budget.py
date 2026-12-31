@@ -87,7 +87,9 @@ class DailyBudgetTracker:
         else:
             self.cap_inr = DEFAULT_DAILY_INR_CAP
 
-        self._state_file = Path(state_file) if state_file is not None else None
+        # Resolve relative paths once so a later os.chdir() cannot redirect
+        # an already-created shared tracker to a different empty database.
+        self._state_file = Path(state_file).resolve() if state_file is not None else None
         self._db_path = (
             self._state_file.with_suffix(".sqlite3") if self._state_file is not None else None
         )
@@ -440,14 +442,19 @@ class DailyBudgetTracker:
             if row["status"] == "committed":
                 if row["reservation_type"] == "provider_call" and abs(actual - previous) > 1e-12:
                     difference = actual - previous
-                    db.execute(
+                    updated = db.execute(
                         """
-                        INSERT INTO budget_daily_spend(utc_day, spent_inr) VALUES (?, ?)
-                        ON CONFLICT(utc_day) DO UPDATE
-                        SET spent_inr=MAX(0, spent_inr + excluded.spent_inr)
+                        UPDATE budget_daily_spend
+                        SET spent_inr=MAX(0, spent_inr + ?)
+                        WHERE utc_day=?
                         """,
-                        (reservation_day, difference),
+                        (difference, reservation_day),
                     )
+                    if updated.rowcount == 0:
+                        db.execute(
+                            "INSERT INTO budget_daily_spend(utc_day, spent_inr) VALUES (?, ?)",
+                            (reservation_day, actual),
+                        )
                     db.execute(
                         "UPDATE budget_reservations SET actual_inr=? WHERE reservation_id=?",
                         (actual, reservation_id),
