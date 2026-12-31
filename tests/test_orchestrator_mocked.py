@@ -138,3 +138,40 @@ def test_orchestrator_mocked_audit_remediate_comms_judge_flow(tmp_path: Path) ->
     assert final_state.runbook.startswith("## Change Summary")
     assert final_state.judge_report["task_success"] == 0.95
     assert (tmp_path / f"{final_state.mission_id}.jsonl").exists()
+
+
+def test_incident_supervisor_order_is_debugger_auditor_remediator() -> None:
+    from agents.supervisor import _apply_pre_guards
+
+    state = OpsState(
+        mission_id="mission_ci_order",
+        user_goal="Investigate failed GitHub Actions workflow",
+        raw_input="OOMKilled Exit Code 137",
+        artifacts={"Dockerfile": "FROM node:latest\\nEXPOSE 22\\n"},
+    )
+
+    choice, _ = _apply_pre_guards(state)
+    assert choice == "debugger"
+
+    state.rca = {"root_cause": "OOMKilled Exit Code 137"}
+    state.trace.append(
+        TraceEvent(step=1, agent="debugger", action="diagnose_ci_failure", status="ok")
+    )
+    choice, _ = _apply_pre_guards(state)
+    assert choice == "auditor"
+
+    state.static_findings = [
+        {"rule_id": "OF-DOCKER-001", "severity": "CRITICAL", "file": "Dockerfile"}
+    ]
+    state.gate_history = [{"decision": "BLOCK"}]
+    state.trace.append(
+        TraceEvent(step=2, agent="auditor", action="audit_repository", status="blocked")
+    )
+    choice, _ = _apply_pre_guards(state)
+    assert choice == "remediator"
+
+    state.trace.append(
+        TraceEvent(step=3, agent="remediator", action="remediate_repository", status="approval_required")
+    )
+    choice, _ = _apply_pre_guards(state)
+    assert choice == "auditor"
