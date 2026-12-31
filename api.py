@@ -13,6 +13,7 @@ Authentication and authorization are enforced at this boundary:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import uuid
@@ -570,7 +571,7 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
             "repository": event["repository"],
         }
 
-    mission_digest = __import__("hashlib").sha256(delivery_id.encode("utf-8")).hexdigest()[:24]
+    mission_digest = hashlib.sha256(delivery_id.encode("utf-8")).hexdigest()[:24]
     mission_id = f"mission_github_{mission_digest}"
     user_goal = (
         f"Investigate failed GitHub Actions workflow {event['workflow_name']!r} "
