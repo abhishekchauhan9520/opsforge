@@ -395,6 +395,21 @@ class ProviderGatewayAdapter:
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
+        if not vectors:
+            # Preserve the keyword-fallback contract for free providers. Hosted
+            # requests still need their input cost settled when the result is empty.
+            if reservation_id is not None:
+                self._ledger_entry(
+                    state=state,
+                    agent=agent,
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=0,
+                    latency_ms=latency_ms,
+                    reservation_id=reservation_id,
+                )
+            return None
+
         self._ledger_entry(
             state=state,
             agent=agent,
@@ -404,6 +419,4 @@ class ProviderGatewayAdapter:
             latency_ms=latency_ms,
             reservation_id=reservation_id,
         )
-        if not vectors:
-            return None
         return [[float(value) for value in vector] for vector in vectors]
