@@ -82,6 +82,61 @@ class OrganizationMember(Base):
     )
 
 
+class AuthOrganization(Base):
+    """PostgreSQL-compatible authentication organization identity."""
+
+    __tablename__ = "auth_organizations"
+
+    org_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthUser(Base):
+    """Credential-bearing identity record; session secrets are never stored here."""
+
+    __tablename__ = "auth_users"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthMembership(Base):
+    """Authentication role mapping; this remains the authorization source of truth."""
+
+    __tablename__ = "auth_memberships"
+
+    org_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_organizations.org_id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthSession(Base):
+    """Hashed opaque session token with explicit expiry and revocation state."""
+
+    __tablename__ = "auth_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_users.user_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_organizations.org_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
 class Project(Base):
     __tablename__ = "projects"
 
