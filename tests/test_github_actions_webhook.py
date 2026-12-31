@@ -169,13 +169,14 @@ def test_signed_webhook_enqueues_postgresql_project_mission(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import core.project_registry as project_registry
+
     from sqlalchemy import create_engine
     from sqlalchemy.orm import Session
 
     from core.mission_queue_postgres import PostgresMissionQueue
     from core.models import Base, Organization
     from core.postgres_stores import PostgresProjectStore
-    import core.project_registry as project_registry
 
     engine = create_engine(
         f"sqlite:///{tmp_path / 'postgres-webhook-contract.db'}",
