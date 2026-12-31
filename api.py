@@ -524,6 +524,17 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
     )
     from core.sqlite_memory import SQLiteMemory
 
+    backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+    if backend != "sqlite":
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "GitHub Actions intake currently requires the unified SQLite identity, "
+                "project registry, queue, and durable mission database. PostgreSQL support "
+                "requires the PostgreSQL identity/project bridge."
+            ),
+        )
+
     secret = os.getenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "").strip()
     if not secret:
         raise HTTPException(
