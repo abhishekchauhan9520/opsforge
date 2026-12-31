@@ -778,6 +778,7 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
         "historical_mission_spend_inr": round(mission_spend, 6),
         "historical_mission_count": mission_count,
         "scope": principal.org_id,
+        "budget_scope": "organization",
     }
 
 
