@@ -219,6 +219,29 @@ def test_legacy_memory_tables_are_namespaced_before_alembic_schema(
                 FOREIGN KEY(mission_id) REFERENCES missions(mission_id)
             );
             CREATE INDEX idx_incidents_project ON incidents(project_id);
+            CREATE TABLE github_webhook_deliveries (
+                delivery_id TEXT PRIMARY KEY,
+                repository TEXT NOT NULL,
+                org_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                mission_id TEXT NOT NULL,
+                event_fingerprint TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                created_utc TEXT NOT NULL
+            );
+            INSERT INTO github_webhook_deliveries(
+                delivery_id, repository, org_id, project_id, mission_id,
+                event_fingerprint, status, created_utc
+            ) VALUES (
+                '12345678-1234-1234-1234-123456789012',
+                'acme/payments',
+                'default',
+                'legacy',
+                'legacy_mission',
+                'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'queued',
+                '2025-01-01T00:00:00+00:00'
+            );
             INSERT INTO projects(project_id, name, metadata_json, created_utc)
             VALUES ('legacy', 'Legacy project', '{"repository_scope":"."}', '2025-01-01T00:00:00+00:00');
             INSERT INTO missions(
@@ -250,7 +273,26 @@ def test_legacy_memory_tables_are_namespaced_before_alembic_schema(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             ).fetchall()
         }
-        assert {"memory_projects", "memory_missions", "memory_incidents"} <= table_names
+        assert {
+            "memory_projects",
+            "memory_missions",
+            "memory_incidents",
+            "memory_github_webhook_deliveries",
+        } <= table_names
+        assert "github_webhook_deliveries" not in table_names
+        saved_delivery = db.execute(
+            """
+            SELECT delivery_id, repository, project_id, mission_id, event_fingerprint
+            FROM memory_github_webhook_deliveries
+            """
+        ).fetchone()
+        assert saved_delivery == (
+            "12345678-1234-1234-1234-123456789012",
+            "acme/payments",
+            "legacy",
+            "legacy_mission",
+            "a" * 64,
+        )
         assert "projects" not in table_names
         assert "missions" not in table_names
         assert "incidents" not in table_names
