@@ -86,3 +86,71 @@ def test_migration_preserves_backup_and_imports_records(tmp_path) -> None:
     assert (run_dir / "memory_index.json.pre_sqlite_backup").exists()
     recalled = store.recall_incidents("legacy-project", "OOMKilled payments", limit=5)
     assert len(recalled) == 1
+
+
+def test_github_repository_binding_is_unique_and_tenant_mapped(tmp_path) -> None:
+    store = SQLiteMemory(tmp_path / "opsforge.db")
+    store.upsert_project(
+        "payments",
+        "Payments",
+        {
+            "repository_scope": "payments/",
+            "github_repository": "https://github.com/Acme/Payments.git",
+        },
+        org_id="org_acme",
+    )
+
+    project = store.find_project_by_github_repository("acme/payments")
+    assert project is not None
+    assert project["project_id"] == "payments"
+    assert project["org_id"] == "org_acme"
+    assert project["github_repository"] == "acme/payments"
+
+    listed = store.list_projects(org_id="org_acme")
+    assert listed[0]["metadata"]["github_repository"] == "acme/payments"
+
+    try:
+        store.upsert_project(
+            "payments-copy",
+            "Payments copy",
+            {"github_repository": "ACME/PAYMENTS"},
+            org_id="org_other",
+        )
+    except ValueError as exc:
+        assert "already connected" in str(exc)
+    else:
+        raise AssertionError("one GitHub repository must not be bound to two tenant projects")
+
+
+def test_github_delivery_ledger_is_idempotent_and_rejects_key_reuse(tmp_path) -> None:
+    store = SQLiteMemory(tmp_path / "opsforge.db")
+    store.upsert_project(
+        "payments",
+        "Payments",
+        {"github_repository": "acme/payments"},
+        org_id="org_acme",
+    )
+
+    fields = {
+        "delivery_id": "12345678-1234-1234-1234-123456789012",
+        "repository": "Acme/Payments",
+        "org_id": "org_acme",
+        "project_id": "payments",
+        "mission_id": "mission_github_1",
+    }
+    created, first = store.register_github_delivery(**fields)
+    duplicate, second = store.register_github_delivery(**fields)
+
+    assert created is True
+    assert duplicate is False
+    assert first["mission_id"] == second["mission_id"]
+    assert second["status"] == "queued"
+
+    try:
+        store.register_github_delivery(
+            **(fields | {"repository": "acme/other-repo"})
+        )
+    except ValueError as exc:
+        assert "reused with different event data" in str(exc)
+    else:
+        raise AssertionError("delivery identifiers must not be reusable for different events")
