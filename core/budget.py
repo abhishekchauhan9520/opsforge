@@ -373,7 +373,11 @@ class DailyBudgetTracker:
                     f"₹{self.cap_inr:.2f}); requested reservation ₹{amount:.4f}."
                 )
 
-            if mission_cap is not None and mission_cap > 0 and org_id and mission_id:
+            if mission_cap is not None and org_id and mission_id:
+                if mission_cap <= 0:
+                    raise DailyBudgetExceededError(
+                        f"Mission budget cap is zero for {mission_id!r}; hosted calls are disabled."
+                    )
                 mission_row = db.execute(
                     """
                     SELECT COALESCE(SUM(actual_inr), 0) AS actual,
