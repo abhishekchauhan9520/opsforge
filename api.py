@@ -384,7 +384,7 @@ def metrics() -> dict[str, Any]:
 # Mission scope helpers
 # ---------------------------------------------------------------------------
 def _job_for(principal: Principal, mission_id: str) -> dict[str, Any] | None:
-    job = _queue.get(mission_id)
+    job = _queue.get(mission_id, org_id=principal.org_id)
     if job is None:
         return None
     if str(job.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
@@ -397,7 +397,7 @@ def _legacy_visible(principal: Principal) -> bool:
 
 
 def _snapshot_for(principal: Principal, mission_id: str) -> dict[str, Any] | None:
-    job = _queue.get(mission_id)
+    job = _queue.get(mission_id, org_id=principal.org_id)
     if job is not None and str(job.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
         return None
     if job is None and not _legacy_visible(principal):
@@ -488,7 +488,7 @@ def list_missions(
             except (OSError, json.JSONDecodeError):
                 continue
             mission_id = str(state.get("mission_id", snapshot.stem))
-            existing = _queue.get(mission_id)
+            existing = _queue.get(mission_id, org_id=principal.org_id)
             if existing is not None and str(existing.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
                 continue
             ledger = state.get("ledger", []) or []
@@ -918,7 +918,7 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
             mission_id = snapshot.stem
             if mission_id in seen:
                 continue
-            existing = _queue.get(mission_id)
+            existing = _queue.get(mission_id, org_id=principal.org_id)
             if existing is not None and str(existing.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
                 continue
             try:
