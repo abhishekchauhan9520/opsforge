@@ -94,6 +94,14 @@ class ProjectRequest(BaseModel):
     repository_scope: str = "."
 
 
+class BudgetPolicyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    daily_cap_inr: float = Field(default=50.0, ge=0.0)
+    per_mission_cap_inr: float = Field(default=5.0, ge=0.0)
+    worker_step_cap: int = Field(default=10, ge=0)
+    is_active: bool = True
+
+
 class BootstrapRequest(BaseModel):
     org_name: str = Field(min_length=1, max_length=120)
     org_slug: str = Field(min_length=2, max_length=48)
@@ -502,9 +510,222 @@ def get_mission(
     raise HTTPException(status_code=404, detail="mission not found")
 
 
+@app.get("/api/budget/policies")
+def list_budget_policies_route(
+    principal: Principal = Depends(require("read")),
+) -> dict[str, Any]:
+    from core.budget_policy import budget_policy_table_exists, get_active_budget_policy, list_budget_policies
+
+    if not budget_policy_table_exists():
+        return {
+            "policies": [],
+            "effective": None,
+            "migration_required": True,
+        }
+    policies = list_budget_policies(principal.org_id) or []
+    effective = get_active_budget_policy(principal.org_id)
+    effective_payload = (
+        {
+            "daily_cap_inr": effective.daily_cap_inr,
+            "per_mission_cap_inr": effective.per_mission_cap_inr,
+            "worker_step_cap": effective.worker_step_cap,
+            "policy_count": effective.policy_count,
+        }
+        if effective is not None
+        else None
+    )
+    return {
+        "policies": policies,
+        "effective": effective_payload,
+        "migration_required": False,
+    }
+
+
+@app.post("/api/budget/policies", status_code=201)
+def create_budget_policy(
+    payload: BudgetPolicyRequest,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = BudgetPolicy(
+            org_id=principal.org_id,
+            name=payload.name.strip(),
+            daily_cap_inr=payload.daily_cap_inr,
+            per_mission_cap_inr=payload.per_mission_cap_inr,
+            worker_step_cap=payload.worker_step_cap,
+            is_active=payload.is_active,
+        )
+        session.add(policy)
+        session.commit()
+        session.refresh(policy)
+        result = {
+            "id": policy.id,
+            "name": policy.name,
+            "daily_cap_inr": float(policy.daily_cap_inr),
+            "per_mission_cap_inr": float(policy.per_mission_cap_inr),
+            "worker_step_cap": int(policy.worker_step_cap),
+            "is_active": bool(policy.is_active),
+            "created_at": policy.created_at.isoformat(),
+        }
+    except Exception as exc:
+        session.rollback()
+        from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+        if isinstance(exc, IntegrityError):
+            raise HTTPException(
+                status_code=409,
+                detail="budget policy conflicts with the durable organization schema",
+            ) from exc
+        if isinstance(exc, SQLAlchemyError):
+            raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+        raise
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_created",
+        policy_id=result["id"],
+        name=result["name"],
+        is_active=result["is_active"],
+    )
+    return {"policy": result}
+
+
+@app.put("/api/budget/policies/{policy_id}")
+def update_budget_policy(
+    policy_id: str,
+    payload: BudgetPolicyRequest,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = session.get(BudgetPolicy, policy_id)
+        if policy is None or policy.org_id != principal.org_id:
+            raise HTTPException(status_code=404, detail="budget policy not found")
+        policy.name = payload.name.strip()
+        policy.daily_cap_inr = payload.daily_cap_inr
+        policy.per_mission_cap_inr = payload.per_mission_cap_inr
+        policy.worker_step_cap = payload.worker_step_cap
+        policy.is_active = payload.is_active
+        session.commit()
+        result = {
+            "id": policy.id,
+            "name": policy.name,
+            "daily_cap_inr": float(policy.daily_cap_inr),
+            "per_mission_cap_inr": float(policy.per_mission_cap_inr),
+            "worker_step_cap": int(policy.worker_step_cap),
+            "is_active": bool(policy.is_active),
+            "created_at": policy.created_at.isoformat(),
+        }
+    except HTTPException:
+        session.rollback()
+        raise
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="budget policy conflicts with the durable organization schema",
+        ) from exc
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_updated",
+        policy_id=result["id"],
+        name=result["name"],
+        is_active=result["is_active"],
+    )
+    return {"policy": result}
+
+
+@app.delete("/api/budget/policies/{policy_id}")
+def deactivate_budget_policy(
+    policy_id: str,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+    from sqlalchemy.exc import SQLAlchemyError
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = session.get(BudgetPolicy, policy_id)
+        if policy is None or policy.org_id != principal.org_id:
+            raise HTTPException(status_code=404, detail="budget policy not found")
+        policy.is_active = False
+        session.commit()
+        result = {"id": policy.id, "is_active": False}
+    except HTTPException:
+        session.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_deactivated",
+        policy_id=result["id"],
+    )
+    return {"policy": result}
+
+
 @app.get("/api/budget")
 def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str, Any]:
+    from core.budget_policy import get_active_budget_policy
+
     tracker = shared_budget_tracker()
+    policy = get_active_budget_policy(principal.org_id)
+    org_spend = tracker.organization_spent_today(principal.org_id)
+    org_reserved = tracker.organization_reserved_today(principal.org_id)
+    org_cap = policy.daily_cap_inr if policy is not None else None
+    org_remaining = (
+        tracker.organization_remaining_today(principal.org_id, org_cap)
+        if org_cap is not None
+        else None
+    )
     mission_spend = 0.0
     mission_count = 0
     jobs = _queue.list(limit=10000, org_id=principal.org_id)
@@ -544,10 +765,16 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
                 if isinstance(entry, dict)
             )
     return {
-        "daily_spend_inr": tracker.spent_today(),
-        "daily_reserved_inr": tracker.reserved_today(),
-        "daily_remaining_inr": tracker.remaining_today(),
-        "daily_cap_inr": tracker.cap_inr,
+        # Tenant-visible spend is scoped to the authenticated organization.
+        "daily_spend_inr": org_spend,
+        "daily_reserved_inr": org_reserved,
+        "daily_remaining_inr": org_remaining,
+        "daily_cap_inr": org_cap,
+        "per_mission_cap_inr": (
+            policy.per_mission_cap_inr if policy is not None else None
+        ),
+        "worker_step_cap": policy.worker_step_cap if policy is not None else None,
+        "active_policy_count": policy.policy_count if policy is not None else 0,
         "historical_mission_spend_inr": round(mission_spend, 6),
         "historical_mission_count": mission_count,
         "scope": principal.org_id,
