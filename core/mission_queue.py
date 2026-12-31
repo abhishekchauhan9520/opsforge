@@ -27,6 +27,16 @@ class MissionScopeConflict(RuntimeError):
 
 
 class MissionQueue:
+    def __new__(cls, db_path: Path | str | None = None):
+        backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+        if cls is MissionQueue and backend == "postgresql":
+            from core.mission_queue_postgres import PostgresMissionQueue
+
+            return PostgresMissionQueue()
+        if backend not in {"sqlite", "postgresql"}:
+            raise ValueError("OPSFORGE_DB_BACKEND must be sqlite or postgresql")
+        return super().__new__(cls)
+
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path or os.getenv("OPSFORGE_DB", "opsforge.db"))
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -41,7 +51,12 @@ class MissionQueue:
                     lifecycle_state TEXT NOT NULL,
                     created_utc TEXT NOT NULL,
                     updated_utc TEXT NOT NULL,
-                    error TEXT NOT NULL DEFAULT ''
+                    error TEXT NOT NULL DEFAULT '',
+                    spend_inr REAL NOT NULL DEFAULT 0,
+                    worker_steps INTEGER NOT NULL DEFAULT 0,
+                    cancelled INTEGER NOT NULL DEFAULT 0,
+                    done INTEGER NOT NULL DEFAULT 0,
+                    halt_reason TEXT NOT NULL DEFAULT ''
                 )
                 """
             )
@@ -50,6 +65,15 @@ class MissionQueue:
                 db.execute(
                     f"ALTER TABLE mission_jobs ADD COLUMN org_id TEXT NOT NULL DEFAULT '{LEGACY_ORG_ID}'"
                 )
+            for column, definition in (
+                ("spend_inr", "REAL NOT NULL DEFAULT 0"),
+                ("worker_steps", "INTEGER NOT NULL DEFAULT 0"),
+                ("cancelled", "INTEGER NOT NULL DEFAULT 0"),
+                ("done", "INTEGER NOT NULL DEFAULT 0"),
+                ("halt_reason", "TEXT NOT NULL DEFAULT ''"),
+            ):
+                if column not in columns:
+                    db.execute(f"ALTER TABLE mission_jobs ADD COLUMN {column} {definition}")
             db.execute("CREATE INDEX IF NOT EXISTS idx_mission_jobs_org ON mission_jobs(org_id, created_utc)")
 
     def submit(self, mission_id: str, payload: dict[str, Any], org_id: str = LEGACY_ORG_ID) -> dict[str, Any]:
@@ -127,6 +151,11 @@ class MissionQueue:
         lifecycle_state: str | None = None,
         error: str | None = None,
         org_id: str | None = None,
+        spend_inr: float | None = None,
+        worker_steps: int | None = None,
+        cancelled: bool | None = None,
+        done: bool | None = None,
+        halt_reason: str | None = None,
     ) -> dict[str, Any] | None:
         with self._lock, sqlite3.connect(self.db_path) as db:
             db.row_factory = sqlite3.Row
@@ -146,10 +175,18 @@ class MissionQueue:
                     SET status=COALESCE(?, status),
                         lifecycle_state=COALESCE(?, lifecycle_state),
                         error=COALESCE(?, error),
+                        spend_inr=COALESCE(?, spend_inr),
+                        worker_steps=COALESCE(?, worker_steps),
+                        cancelled=COALESCE(?, cancelled),
+                        done=COALESCE(?, done),
+                        halt_reason=COALESCE(?, halt_reason),
                         updated_utc=?
                     WHERE mission_id=?
                     """,
-                    (status, lifecycle_state, error, utc_now_iso(), mission_id),
+                    (
+                        status, lifecycle_state, error, spend_inr, worker_steps,
+                        cancelled, done, halt_reason, utc_now_iso(), mission_id,
+                    ),
                 )
             else:
                 db.execute(
@@ -158,10 +195,18 @@ class MissionQueue:
                     SET status=COALESCE(?, status),
                         lifecycle_state=COALESCE(?, lifecycle_state),
                         error=COALESCE(?, error),
+                        spend_inr=COALESCE(?, spend_inr),
+                        worker_steps=COALESCE(?, worker_steps),
+                        cancelled=COALESCE(?, cancelled),
+                        done=COALESCE(?, done),
+                        halt_reason=COALESCE(?, halt_reason),
                         updated_utc=?
                     WHERE mission_id=? AND org_id=?
                     """,
-                    (status, lifecycle_state, error, utc_now_iso(), mission_id, org_id),
+                    (
+                        status, lifecycle_state, error, spend_inr, worker_steps,
+                        cancelled, done, halt_reason, utc_now_iso(), mission_id, org_id,
+                    ),
                 )
         return self.get(mission_id, org_id=org_id)
 
@@ -170,5 +215,8 @@ class MissionQueue:
             mission_id,
             status="cancelled",
             lifecycle_state="CANCELLED",
+            cancelled=True,
+            done=True,
+            halt_reason="cancelled via API",
             org_id=org_id,
         )
