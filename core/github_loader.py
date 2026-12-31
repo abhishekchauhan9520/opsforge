@@ -9,6 +9,7 @@ import zipfile
 from pathlib import PurePosixPath
 from urllib.parse import quote
 
+from core.github_http import safe_github_urlopen
 from core.tools import validate_artifact_path
 
 MAX_ZIP_BYTES = 10 * 1024 * 1024  # 10 MB zipball cap
@@ -123,7 +124,7 @@ def fetch_public_github_repo(
         zip_url = f"https://codeload.github.com/{owner}/{repo}/zip/{quote(ref, safe='/')}"
         headers = {"User-Agent": "OpsForge/1.0"}
     req = urllib.request.Request(zip_url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with safe_github_urlopen(req, timeout=timeout) as resp:
         data = resp.read(MAX_ZIP_BYTES + 1)
     if len(data) > MAX_ZIP_BYTES:
         raise ValueError(
