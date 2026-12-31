@@ -173,6 +173,8 @@ class Mission(Base):
     autonomy_level: Mapped[str] = mapped_column(String(16), default="L2", nullable=False)
     lifecycle_state: Mapped[str] = mapped_column(String(32), default="CREATED", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    payload_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     spend_inr: Mapped[float] = mapped_column(default=0.0, nullable=False)
     worker_steps: Mapped[int] = mapped_column(default=0, nullable=False)
     cancelled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
