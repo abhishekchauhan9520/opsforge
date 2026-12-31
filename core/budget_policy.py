@@ -29,6 +29,35 @@ def budget_policy_table_exists() -> bool:
     return inspect(engine()).has_table(BudgetPolicy.__tablename__)
 
 
+def list_budget_policies(org_id: str) -> list[dict[str, object]] | None:
+    """List all policies for one organization; None means schema not migrated."""
+    normalized_org_id = (org_id or "").strip()
+    if not normalized_org_id or not budget_policy_table_exists():
+        return None
+
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+
+    with session_factory()() as session:
+        policies = session.execute(
+            select(BudgetPolicy)
+            .where(BudgetPolicy.org_id == normalized_org_id)
+            .order_by(BudgetPolicy.created_at, BudgetPolicy.id)
+        ).scalars().all()
+        return [
+            {
+                "id": policy.id,
+                "name": policy.name,
+                "daily_cap_inr": float(policy.daily_cap_inr),
+                "per_mission_cap_inr": float(policy.per_mission_cap_inr),
+                "worker_step_cap": int(policy.worker_step_cap),
+                "is_active": bool(policy.is_active),
+                "created_at": policy.created_at.isoformat(),
+            }
+            for policy in policies
+        ]
+
+
 def get_active_budget_policy(org_id: str) -> EffectiveBudgetPolicy | None:
     """Return effective active policy limits for an organization.
 
@@ -42,7 +71,7 @@ def get_active_budget_policy(org_id: str) -> EffectiveBudgetPolicy | None:
     if not normalized_org_id:
         return None
 
-    from core.database import engine, session_factory
+    from core.database import session_factory
     from core.models import BudgetPolicy
 
     if not budget_policy_table_exists():
