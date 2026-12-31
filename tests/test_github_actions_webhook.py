@@ -107,6 +107,40 @@ def test_invalid_signature_cannot_enqueue_a_mission(webhook_client) -> None:
     assert queue.list(org_id="org_acme") == []
 
 
+def test_delivery_id_reuse_with_a_different_commit_is_rejected(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    delivery = "12345678-1234-1234-1234-123456789012"
+
+    first = _post_event(client, _payload(), delivery=delivery)
+    assert first.status_code == 202
+    assert first.json()["duplicate"] is False
+
+    changed = _payload()
+    changed["workflow_run"]["head_sha"] = "d" * 40
+    conflict = _post_event(client, changed, delivery=delivery)
+
+    assert conflict.status_code == 409
+    jobs = queue.list(org_id="org_acme")
+    assert len(jobs) == 1
+    assert jobs[0]["payload"]["github_actions"]["head_sha"] == "b" * 40
+
+
+def test_oversized_webhook_body_is_rejected(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    response = client.post(
+        "/api/webhooks/github",
+        content=b"x" * (1024 * 1024 + 1),
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "workflow_run",
+            "Content-Length": str(1024 * 1024 + 1),
+        },
+    )
+
+    assert response.status_code == 413
+    assert queue.list() == []
+
+
 def test_unregistered_repository_is_ignored_without_creating_a_job(webhook_client) -> None:
     client, queue, _store = webhook_client
     response = _post_event(client, _payload("other-org/unknown"))
