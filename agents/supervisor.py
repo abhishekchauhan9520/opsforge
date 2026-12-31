@@ -76,18 +76,21 @@ def _deterministic_fallback(state: OpsState) -> str:
     """Deterministic state-machine transition when Prism probability < 0.55."""
     if state.runbook:
         return "finish"
-    if state.raw_input and not state.artifacts and not state.rca:
-        return "debugger"
-    if state.rca and not state.runbook:
-        return "comms"
-    if not state.artifacts:
-        return "architect"
+
     last_worker = _last_worker_agent(state)
+    if state.raw_input and not state.rca and last_worker != "debugger":
+        return "debugger"
+    if state.artifacts and not state.static_findings and last_worker != "auditor":
+        return "auditor"
+    if not state.artifacts:
+        return "comms" if state.rca else "architect"
     if not state.gate_history or last_worker in {"architect", "remediator"}:
         return "auditor"
     if _has_blocking_findings(state) and state.remediation_round < state.max_remediation_rounds:
         if not _artifacts_stagnated(state):
             return "remediator"
+    if state.rca:
+        return "comms"
     return "comms"
 
 
@@ -131,10 +134,16 @@ def _apply_pre_guards(state: OpsState) -> tuple[str | None, str]:
         return "finish", reason
     if state.runbook:
         return "finish", "runbook already generated; finishing mission"
-    if _last_worker_agent(state) == "comms":
+
+    last_worker = _last_worker_agent(state)
+    if state.raw_input and not state.rca and last_worker != "debugger":
+        return "debugger", "raw CI/incident logs require root-cause analysis before artifact review"
+    if state.artifacts and not state.static_findings and last_worker != "auditor":
+        return "auditor", "repository artifacts require deterministic scanning before routing continues"
+    if last_worker == "comms":
         return "finish", "no consecutive comms allowed"
-    if _last_worker_agent(state) in {"architect", "remediator"} and state.artifacts:
-        return "auditor", f"must re-audit artifacts after {_last_worker_agent(state)}"
+    if last_worker in {"architect", "remediator"} and state.artifacts:
+        return "auditor", f"must re-audit artifacts after {last_worker}"
     if (
         _last_worker_agent(state) == "auditor"
         and state.gate_history
@@ -168,6 +177,11 @@ def _apply_post_guards(state: OpsState, chosen: str) -> tuple[str, str]:
         return "comms", "guard: latest gate already AUTO_APPROVE"
     if chosen == "debugger" and not state.raw_input:
         return _deterministic_fallback(state), "guard: no raw_input logs to debug"
+    if chosen == "debugger" and _last_worker_agent(state) == "debugger":
+        target = "auditor" if state.artifacts else "comms"
+        return target, "guard: debugger already completed its one-pass RCA"
+    if chosen == "comms" and state.artifacts and not state.static_findings:
+        return "auditor", "guard: repository artifacts must be scanned before reporting"
     return chosen, ""
 
 
