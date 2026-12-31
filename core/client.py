@@ -225,17 +225,62 @@ class SarvamGateway:
         with self._lock:
             return list(self._ledger)
 
-    def _record_entry(self, state: OpsState | None, entry: LedgerEntry) -> None:
+    def _reserve_budget(
+        self,
+        amount_inr: float,
+        state: OpsState | None,
+    ) -> str | None:
+        """Reserve a known/conservative hosted cost before a legacy gateway call."""
+        if self._budget is None or amount_inr <= 0:
+            return None
+
+        kwargs: dict[str, Any] = {}
+        if state is not None:
+            from core.budget_policy import get_active_budget_policy
+
+            policy = get_active_budget_policy(str(state.org_id))
+            mission_cap = max(0.0, float(state.max_inr))
+            if policy is not None:
+                mission_cap = min(mission_cap, policy.per_mission_cap_inr)
+                kwargs["org_daily_cap_inr"] = policy.daily_cap_inr
+            kwargs.update(
+                {
+                    "org_id": str(state.org_id),
+                    "mission_id": str(state.mission_id),
+                    "mission_cap_inr": mission_cap,
+                    "mission_spent_inr": state.total_inr(),
+                }
+            )
+        return self._budget.reserve(max(0.0, float(amount_inr)), **kwargs)
+
+    def _record_entry(
+        self,
+        state: OpsState | None,
+        entry: LedgerEntry,
+        *,
+        reservation_id: str | None = None,
+    ) -> None:
         with self._lock:
             self._ledger.append(entry)
             if state is not None:
                 state.ledger.append(entry)
-        if self._budget is not None and entry.estimated_inr > 0:
-            self._budget.record_spend(entry.estimated_inr)
-
-    def _call_with_retry(self, fn: Callable[[], Any], op_name: str) -> Any:
         if self._budget is not None:
-            self._budget.check_available()
+            if reservation_id is not None:
+                self._budget.commit_reservation(reservation_id, entry.estimated_inr)
+            elif entry.estimated_inr > 0:
+                self._budget.record_spend(
+                    entry.estimated_inr,
+                    org_id=str(state.org_id) if state is not None else "",
+                    mission_id=str(state.mission_id) if state is not None else "",
+                )
+
+    def _call_with_retry(
+        self,
+        fn: Callable[[], Any],
+        op_name: str,
+        *,
+        reservation_id: str | None = None,
+    ) -> Any:
         last_exc: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -247,6 +292,12 @@ class SarvamGateway:
                 err_code = _extract_error_code(exc)
                 safe_msg = mask_secrets(str(exc))
                 if not should_retry:
+                    if (
+                        reservation_id is not None
+                        and self._budget is not None
+                        and not is_retryable_error(exc)
+                    ):
+                        self._budget.release_reservation(reservation_id)
                     logger.error(
                         "Sarvam %s failed (non-retryable or exhausted, status=%s, code=%s): %s",
                         op_name,
