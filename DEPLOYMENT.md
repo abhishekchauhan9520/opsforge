@@ -7,6 +7,8 @@
 - Runtime dependencies verified importable: `python-dotenv`, `pyyaml`, `streamlit`
   (with `numpy`, `pandas`, `pyarrow<27`, `pillow`, `websockets` as working transitive deps)
 - Run `python verify_environment.py` any time to re-verify wheel/interpreter compatibility
+- CI installs `.[dev,hosted]` to verify the full optional SDK import set, including `jiter`.
+  The hosted extra installs SDKs only; it does not enable hosted inference or require an API key.
 
 > **Note:** If `pip check` reports packages "not supported on this platform", or imports fail
 > with `No module named 'numpy._core._multiarray_umath'`-style errors, the venv has wheels
