@@ -145,7 +145,16 @@ def _apply_pre_guards(state: OpsState) -> tuple[str | None, str]:
     if last_worker in {"architect", "remediator"} and state.artifacts:
         return "auditor", f"must re-audit artifacts after {last_worker}"
     if (
-        _last_worker_agent(state) == "auditor"
+        last_worker == "auditor"
+        and state.gate_history
+        and state.gate_history[-1].get("decision") in {"BLOCK", "HUMAN_REVIEW"}
+        and _has_blocking_findings(state)
+        and state.remediation_round < state.max_remediation_rounds
+        and not _artifacts_stagnated(state)
+    ):
+        return "remediator", "unresolved deterministic findings require policy-controlled remediation"
+    if (
+        last_worker == "auditor"
         and state.gate_history
         and state.gate_history[-1].get("decision") == "AUTO_APPROVE"
         and not state.runbook
