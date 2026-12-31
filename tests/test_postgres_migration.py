@@ -20,3 +20,20 @@ def test_postgres_import_rejects_unknown_format(tmp_path: Path) -> None:
     result = import_sqlite_snapshot("postgresql+psycopg://user:secret@db/opsforge", snapshot)
     assert result["imported"] is False
     assert "unsupported" in str(result["reason"])
+
+
+def test_postgresql_dsn_uses_psycopg_v3_driver() -> None:
+    from core.persistence import normalize_postgresql_dsn
+
+    assert normalize_postgresql_dsn(
+        "postgresql://user:secret@db.example/opsforge"
+    ) == "postgresql+psycopg://user:secret@db.example/opsforge"
+    assert normalize_postgresql_dsn(
+        "postgres://user:secret@db.example/opsforge"
+    ) == "postgresql+psycopg://user:secret@db.example/opsforge"
+    assert normalize_postgresql_dsn(
+        "postgresql+psycopg2://user:secret@db.example/opsforge"
+    ) == "postgresql+psycopg://user:secret@db.example/opsforge"
+    assert normalize_postgresql_dsn(
+        "postgresql+psycopg://user:secret@db.example/opsforge"
+    ) == "postgresql+psycopg://user:secret@db.example/opsforge"
