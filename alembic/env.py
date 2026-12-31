@@ -37,6 +37,20 @@ def _resolve_url() -> str:
     return f"sqlite:///{location}"
 
 
+def _prepare_sqlite_identity_schema() -> None:
+    """Move legacy authentication tables before Alembic creates durable tables."""
+    backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+    if backend == "postgresql":
+        return
+    if backend != "sqlite":
+        raise ValueError("OPSFORGE_DB_BACKEND must be sqlite or postgresql")
+
+    from core.identity import IdentityStore
+
+    db_path = os.getenv("OPSFORGE_DB", "opsforge.db").strip() or "opsforge.db"
+    IdentityStore(db_path)
+
+
 def _include_object(object, name, type_, reflected, compare_to):
     # Only manage tables known to our metadata; leave alembic_version alone.
     if type_ == "table" and name == "alembic_version":
@@ -61,6 +75,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    _prepare_sqlite_identity_schema()
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = _resolve_url()
     connectable = engine_from_config(
