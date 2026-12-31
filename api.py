@@ -545,6 +545,7 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
             )
     return {
         "daily_spend_inr": tracker.spent_today(),
+        "daily_reserved_inr": tracker.reserved_today(),
         "daily_remaining_inr": tracker.remaining_today(),
         "daily_cap_inr": tracker.cap_inr,
         "historical_mission_spend_inr": round(mission_spend, 6),
