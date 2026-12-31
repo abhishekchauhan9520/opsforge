@@ -38,6 +38,7 @@ def test_postgres_identity_bootstrap_mirrors_durable_tenant_rows(
     assert identity_store.organization_count() == 1
 
     from sqlalchemy import select
+
     from core.database import session_factory
     from core.models import Organization, OrganizationMember, User
 
@@ -114,6 +115,7 @@ def test_postgres_identity_add_member_updates_durable_role(
     )
 
     from sqlalchemy import select
+
     from core.database import session_factory
     from core.models import OrganizationMember, User
 
