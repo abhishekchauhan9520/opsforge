@@ -1,0 +1,47 @@
+diff --git a/Dockerfile b/Dockerfile
+index a488c83..b549ba2 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -1,4 +1,5 @@
+-FROM node:latest
++FROM node:20-alpine
+ WORKDIR /app
+ COPY . .
+-EXPOSE 22
++USER node
++HEALTHCHECK CMD wget -qO- http://localhost:3000/health || exit 1
+diff --git a/deployment.yaml b/deployment.yaml
+index 213c973..1cec70a 100644
+--- a/deployment.yaml
++++ b/deployment.yaml
+@@ -7,9 +7,27 @@ spec:
+     spec:
+       containers:
+         - name: payments-worker
+-          image: payments-worker:latest
++          image: payments-worker:1.0.0
+           securityContext:
+-            privileged: true
++            privileged: false
++            runAsNonRoot: true
++            runAsUser: 1000
++          resources:
++            requests:
++              memory: 256Mi
++            limits:
++              memory: 1Gi
++          livenessProbe:
++            httpGet:
++              path: /health
++              port: 3000
++          readinessProbe:
++            httpGet:
++              path: /health
++              port: 3000
+           env:
+             - name: DB_PASSWORD
+-              value: hardcoded-password
++              valueFrom:
++                secretKeyRef:
++                  name: payments-secrets
++                  key: db-password

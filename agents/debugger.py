@@ -8,7 +8,6 @@ import time
 from typing import Any
 
 from agents._json_utils import extract_message_content, make_nonce_fence, parse_json_4layer
-from core.client import SarvamGateway, _extract_status_code
 from core.memory import IncidentMemory
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import (
@@ -21,6 +20,15 @@ from core.tools import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _extract_http_status(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    response = getattr(exc, "response", None)
+    status = getattr(response, "status_code", None)
+    return status if isinstance(status, int) else None
 
 PRIMARY_MODEL = "deepseekv4.1-flash-1214"
 FALLBACK_MODEL = "deepseekv4.1-flash-1017"
@@ -45,7 +53,7 @@ Return ONLY a valid JSON object matching this exact schema:
 
 
 def _call_with_model_fallback(
-    gateway: SarvamGateway,
+    gateway: Any,
     *,
     messages: list[dict[str, Any]],
     state: OpsState,
@@ -65,7 +73,7 @@ def _call_with_model_fallback(
         )
         return resp, PRIMARY_MODEL
     except Exception as exc:
-        status = _extract_status_code(exc)
+        status = _extract_http_status(exc)
         if status in {429, 503}:
             logger.warning("Primary %s exhausted (%s); falling back to %s", PRIMARY_MODEL, status, FALLBACK_MODEL)
             resp = gateway.chat_v2(
@@ -82,7 +90,7 @@ def _call_with_model_fallback(
         raise
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Execute Debugger worker agent to produce structured state.rca."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1

@@ -1,0 +1,25 @@
+{
+  "title": "OpsForge Production",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "type": "stat",
+      "title": "Saved Missions",
+      "targets": [{ "expr": "opsforge_missions_saved" }],
+      "gridPos": { "x": 0, "y": 0, "w": 8, "h": 6 }
+    },
+    {
+      "type": "gauge",
+      "title": "Daily Spend (INR)",
+      "targets": [{ "expr": "opsforge_daily_spend_inr" }],
+      "gridPos": { "x": 8, "y": 0, "w": 8, "h": 6 }
+    },
+    {
+      "type": "stat",
+      "title": "Daily Cap (INR)",
+      "targets": [{ "expr": "opsforge_daily_cap_inr" }],
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 6 }
+    }
+  ]
+}

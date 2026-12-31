@@ -1,14 +1,27 @@
 [project]
 name = "opsforge"
 version = "0.1.0"
-description = "Pure-Python multi-agent AI DevOps control plane powered exclusively by Sarvam AI /v2 APIs"
+description = "Local-first, provider-independent engineering control plane"
 requires-python = ">=3.11"
 dependencies = [
-    "openai",
-    "sarvamai==0.1.52",
     "python-dotenv",
     "pyyaml>=6.0",
+    "streamlit>=1.40",
+    "fastapi>=0.115",
+    "sse-starlette>=2.0",
+    "sqlalchemy>=2.0",
+    "alembic>=1.14",
 ]
+
+[project.optional-dependencies]
+hosted = ["openai", "sarvamai==0.1.52"]
+postgresql = ["psycopg[binary]>=3.2"]
+metrics = ["prometheus-client>=0.21"]
+dev = ["pytest", "pytest-mock", "ruff", "httpx"]
+
+[project.scripts]
+opsforge = "cli:main"
+opsforge-smoke = "smoke_test:main"
 
 [tool.ruff]
 target-version = "py311"
@@ -17,6 +30,17 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "W", "B", "UP"]
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# FastAPI dependency injection uses Depends(...) in defaults by design.
+"api.py" = ["B008"]
+
+[tool.setuptools]
+py-modules = ["app", "cli", "smoke_test", "samples"]
+
+[tool.setuptools.packages.find]
+include = ["core*", "agents*"]
+exclude = ["runs*", "bench*", "fixtures*", "tests*"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]

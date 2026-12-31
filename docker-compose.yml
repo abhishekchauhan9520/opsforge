@@ -1,0 +1,95 @@
+services:
+  api:
+    build: .
+    command: ["python", "-m", "uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./runs:/app/runs
+      - ./opsforge.db:/app/opsforge.db
+    environment:
+      OPSFORGE_DAILY_INR_CAP: "50"
+      OPSFORGE_DB_BACKEND: "sqlite"
+      OPSFORGE_AUTH_MODE: "session"
+      OPSFORGE_ALLOWED_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["python", "-m", "core.worker_loop"]
+    volumes:
+      - ./runs:/app/runs
+      - ./opsforge.db:/app/opsforge.db
+    environment:
+      OPSFORGE_DAILY_INR_CAP: "50"
+      OPSFORGE_DB_BACKEND: "sqlite"
+      OPSFORGE_AUTH_MODE: "session"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  streamlit:
+    build: .
+    command: ["streamlit", "run", "app.py", "--server.address", "0.0.0.0", "--server.port", "8501", "--browser.gatherUsageStats", "false"]
+    ports:
+      - "8501:8501"
+    volumes:
+      - ./runs:/app/runs
+      - ./opsforge.db:/app/opsforge.db
+    environment:
+      OPSFORGE_DAILY_INR_CAP: "50"
+      OPSFORGE_DB_BACKEND: "sqlite"
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  next:
+    build:
+      context: ./web
+    ports:
+      - "3000:3000"
+    environment:
+      OPSFORGE_API_INTERNAL: "http://api:8000"
+      OPSFORGE_AUTH_MODE: "session"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:3000/login"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    environment:
+      GF_SECURITY_ADMIN_USER: "admin"
+      GF_SECURITY_ADMIN_PASSWORD: "admin"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    depends_on:
+      - prometheus
+    restart: unless-stopped

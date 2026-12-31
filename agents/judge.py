@@ -6,7 +6,6 @@ import json
 import time
 from typing import Any
 
-from core.client import SarvamGateway
 from core.state import OpsState, TraceEvent
 from core.tools import redact_sensitive_text
 
@@ -77,7 +76,7 @@ def build_judge_digest(state: OpsState) -> str:
     return redacted[:MAX_DIGEST_CHARS]
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Run post-loop Meta-Judge via Sarvam Prism and populate state.judge_report."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1

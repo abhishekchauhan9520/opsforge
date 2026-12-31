@@ -51,6 +51,24 @@ flowchart TD
 
 ## Quickstart
 
+### Next.js + FastAPI (current web console)
+
+```powershell
+# 1. API (default session auth; first-run bootstrap is offered at /login)
+.\.venv\Scripts\python.exe -m uvicorn api:app --host 127.0.0.1 --port 8000
+
+# 2. Web console (proxies /api to the backend; same-origin cookies)
+cd web
+npm run dev
+```
+
+Open `http://localhost:3000` and create the first organization and owner account.
+`OPSFORGE_AUTH_MODE=oidc` is available for SSO deployments. Set
+`OPSFORGE_ALLOW_BOOTSTRAP=0` after initial setup or run
+`OPSFORGE_COOKIE_SECURE=1` behind HTTPS.
+
+### Legacy Streamlit console
+
 ```powershell
 # 1. Activate venv and install deps
 .\.venv\Scripts\Activate.ps1

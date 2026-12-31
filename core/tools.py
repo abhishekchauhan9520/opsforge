@@ -334,7 +334,7 @@ def _check_image_tag(image: str, filename: str) -> str | None:
 
 
 def scan_k8s_yaml(filename: str, content: str) -> list[dict[str, Any]]:
-    """Deterministic Kubernetes YAML scanner (OF-K8S-001..006), capped at 1 MB."""
+    """Deterministic Kubernetes YAML scanner (OF-K8S-001..008), capped at 1 MB."""
     findings: list[dict[str, Any]] = []
     if not content:
         return findings
@@ -367,6 +367,71 @@ def scan_k8s_yaml(filename: str, content: str) -> list[dict[str, Any]]:
     for doc in docs:
         if not isinstance(doc, dict):
             continue
+        kind = str(doc.get("kind", ""))
+
+        # OF-K8S-007: dangerous RBAC (wildcards, cluster-admin binding)
+        if kind in {"Role", "ClusterRole"}:
+            role_name = ""
+            metadata = doc.get("metadata")
+            if isinstance(metadata, dict):
+                role_name = str(metadata.get("name", ""))
+            rules = doc.get("rules") if isinstance(doc.get("rules"), list) else []
+            for rule in rules:
+                if not isinstance(rule, dict):
+                    continue
+                verbs = rule.get("verbs") if isinstance(rule.get("verbs"), list) else []
+                resources = rule.get("resources") if isinstance(rule.get("resources"), list) else []
+                if "*" in verbs:
+                    findings.append(
+                        _finding(
+                            "OF-K8S-007",
+                            "CRITICAL",
+                            filename,
+                            1,
+                            f"{kind} '{role_name}' grants wildcard verbs (*) — full API takeover risk.",
+                        )
+                    )
+                if "*" in resources:
+                    findings.append(
+                        _finding(
+                            "OF-K8S-007",
+                            "CRITICAL",
+                            filename,
+                            1,
+                            f"{kind} '{role_name}' grants wildcard resources (*).",
+                        )
+                    )
+        elif kind in {"RoleBinding", "ClusterRoleBinding"}:
+            role_ref = doc.get("roleRef") if isinstance(doc.get("roleRef"), dict) else {}
+            if str(role_ref.get("name", "")).lower() == "cluster-admin":
+                findings.append(
+                    _finding(
+                        "OF-K8S-007",
+                        "CRITICAL",
+                        filename,
+                        1,
+                        f"{kind} binds subjects to 'cluster-admin' — verify least-privilege need.",
+                    )
+                )
+
+        # OF-K8S-008: allow-all NetworkPolicy
+        elif kind == "NetworkPolicy":
+            np_spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
+            pod_sel = np_spec.get("podSelector") if isinstance(np_spec.get("podSelector"), dict) else {}
+            ingress = np_spec.get("ingress") if isinstance(np_spec.get("ingress"), list) else []
+            if not pod_sel.get("matchLabels") and any(
+                isinstance(rule, dict) and not rule.get("from") for rule in ingress
+            ):
+                findings.append(
+                    _finding(
+                        "OF-K8S-008",
+                        "HIGH",
+                        filename,
+                        1,
+                        "NetworkPolicy selects ALL pods and allows ingress from every source (empty 'from').",
+                    )
+                )
+
         spec = doc.get("spec") if isinstance(doc.get("spec"), dict) else {}
         template = spec.get("template") if isinstance(spec.get("template"), dict) else None
         pod_spec = (
@@ -796,6 +861,148 @@ def scan_github_actions(filename: str, content: str) -> list[dict[str, Any]]:
     return findings
 
 
+# --- GitLab CI Scanner (OF-GL-*) ---
+_GITLAB_RESERVED_KEYS = {
+    "stages",
+    "variables",
+    "include",
+    "image",
+    "services",
+    "workflow",
+    "default",
+    "before_script",
+    "after_script",
+    "cache",
+    "types",
+    "pages",
+}
+
+
+def _scan_gitlab_image(image: Any, where: str, filename: str) -> list[dict[str, Any]]:
+    """OF-GL-002: job/global images must be pinned with a tag or digest."""
+    if isinstance(image, str):
+        if image.strip() and ":" not in image and "@" not in image:
+            return [
+                _finding(
+                    "OF-GL-002",
+                    "HIGH",
+                    filename,
+                    1,
+                    f"{where} uses unpinned image '{image}' (no tag or digest).",
+                )
+            ]
+    elif isinstance(image, dict):
+        name = str(image.get("name", "")).strip()
+        if name and "tag" not in image and "digest" not in image:
+            return [
+                _finding(
+                    "OF-GL-002",
+                    "HIGH",
+                    filename,
+                    1,
+                    f"{where} uses unpinned image '{name}' (no tag or digest).",
+                )
+            ]
+    return []
+
+
+def scan_gitlab_ci(filename: str, content: str) -> list[dict[str, Any]]:
+    """Deterministic GitLab CI pipeline scanner (OF-GL-001..005), capped at 1 MB."""
+    findings: list[dict[str, Any]] = []
+    if not content:
+        return findings
+    if len(content.encode("utf-8")) > MAX_YAML_BYTES:
+        return [
+            _finding(
+                "OF-GL-001",
+                "CRITICAL",
+                filename,
+                1,
+                f"GitLab CI YAML exceeds 1 MB size cap ({len(content.encode('utf-8'))} bytes).",
+            )
+        ]
+
+    try:
+        data = yaml.safe_load(content)
+    except yaml.YAMLError as exc:
+        return [_finding("OF-GL-001", "CRITICAL", filename, 1, f"Invalid GitLab CI YAML: {exc}")]
+
+    if not isinstance(data, dict):
+        return findings
+
+    secret_name = re.compile(r"(PASSWORD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY)", re.IGNORECASE)
+
+    # OF-GL-002: default pipeline image must be pinned
+    if data.get("image") is not None:
+        findings.extend(_scan_gitlab_image(data.get("image"), "Pipeline default image", filename))
+
+    # OF-GL-003: plaintext secrets in variables
+    variables = data.get("variables") if isinstance(data.get("variables"), dict) else {}
+    for var_name, var_value in variables.items():
+        if (
+            secret_name.search(str(var_name))
+            and isinstance(var_value, str)
+            and var_value.strip()
+            and "$" not in var_value
+        ):
+            findings.append(
+                _finding(
+                    "OF-GL-003",
+                    "CRITICAL",
+                    filename,
+                    1,
+                    f"Pipeline variable '{var_name}' sets a plaintext secret; use project CI/CD variables or a vault.",
+                )
+            )
+
+    # OF-GL-005: remote pipeline includes over unverified http
+    include = data.get("include")
+    include_items = include if isinstance(include, list) else [include] if isinstance(include, str) else []
+    for item in include_items:
+        if isinstance(item, str) and item.startswith("http://"):
+            findings.append(
+                _finding(
+                    "OF-GL-005",
+                    "HIGH",
+                    filename,
+                    1,
+                    f"Pipeline includes remote config over unverified http: '{item}'.",
+                )
+            )
+        elif isinstance(item, dict) and str(item.get("url", "")).startswith("http://"):
+            findings.append(
+                _finding(
+                    "OF-GL-005",
+                    "HIGH",
+                    filename,
+                    1,
+                    f"Pipeline includes remote config over unverified http: '{item.get('url')}'.",
+                )
+            )
+
+    # OF-GL-002/004: per-job checks
+    for job_name, job in data.items():
+        if job_name in _GITLAB_RESERVED_KEYS or not isinstance(job, dict):
+            continue
+        if job.get("image") is not None:
+            findings.extend(_scan_gitlab_image(job.get("image"), f"Job '{job_name}' image", filename))
+        script = job.get("script") if isinstance(job.get("script"), list) else []
+        for line in script:
+            line_text = str(line)
+            echo_match = re.search(r"echo\s+[^\n]*\$(\w+)", line_text)
+            if echo_match and secret_name.search(echo_match.group(1)):
+                findings.append(
+                    _finding(
+                        "OF-GL-004",
+                        "HIGH",
+                        filename,
+                        1,
+                        f"Job '{job_name}' echoes secret-like variable '${echo_match.group(1)}' into the job log.",
+                    )
+                )
+    return findings
+
+
 # --- Prompt-Injection Firewall (OF-INJ-*) ---
 _INJECTION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     (
@@ -892,6 +1099,8 @@ def scan_cross_file(artifacts: dict[str, str]) -> list[dict[str, Any]]:
     ci_secret_refs: set[str] = set()
     ci_file = ""
     env_example_keys: set[str] = set()
+    k8s_workload_present = False
+    networkpolicy_present = False
 
     for fname, content in sorted(artifacts.items()):
         lower = fname.lower()
@@ -915,6 +1124,11 @@ def scan_cross_file(artifacts: dict[str, str]) -> list[dict[str, Any]]:
                 k8s_ports.add(int(m.group(1)))
             for m in re.finditer(r"-\s*name\s*:\s*([A-Z][A-Z0-9_]{2,})", content):
                 k8s_env_names.add(m.group(1))
+            kinds = set(re.findall(r"kind:\s*([A-Za-z]+)", content))
+            if kinds & {"Deployment", "StatefulSet", "DaemonSet", "Pod", "Job", "CronJob"}:
+                k8s_workload_present = True
+            if "NetworkPolicy" in kinds:
+                networkpolicy_present = True
 
         elif ".github/workflows/" in lower and lower.endswith((".yml", ".yaml")):
             ci_file = fname
@@ -981,6 +1195,56 @@ def scan_cross_file(artifacts: dict[str, str]) -> list[dict[str, Any]]:
                         )
                     )
 
+    # OF-XFILE-005: K8s workloads without any NetworkPolicy (default allow-all traffic)
+    if k8s_workload_present and not networkpolicy_present and k8s_file:
+        findings.append(
+            _finding(
+                "OF-XFILE-005",
+                "MEDIUM",
+                k8s_file,
+                1,
+                "Kubernetes workloads are present but no NetworkPolicy restricts traffic "
+                "(namespace defaults to allow-all ingress/egress).",
+            )
+        )
+
+    return findings
+
+
+def scan_helm(filename: str, content: str) -> list[dict[str, Any]]:
+    """Deterministic Helm values/template findings."""
+    findings: list[dict[str, Any]] = []
+    lower = content.lower()
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        stripped = line.strip()
+        lower_line = stripped.lower()
+        if re.search(r"(?:image(?:tag)?|tag)\s*[:=]\s*[\"']?(?:latest|[^\n]*:latest)", lower_line):
+            findings.append(_finding("OF-HELM-001", "HIGH", filename, line_no, "Helm chart pins an :latest container image tag."))
+        if re.search(r"(?:privileged|allowprivilegeescalation)\s*[:=]\s*true", lower_line):
+            findings.append(_finding("OF-HELM-002", "CRITICAL", filename, line_no, "Helm values enable privileged workload or privilege escalation."))
+        if re.search(r"(?:runasroot|runasnonroot)\s*[:=]\s*(?:true|false)", lower_line):
+            if "runasroot" in lower_line or ("runasnonroot" in lower_line and "false" in lower_line):
+                findings.append(_finding("OF-HELM-003", "HIGH", filename, line_no, "Helm workload may run as root."))
+        if re.search(r"(?:limits?|requests?)\s*[:=]", lower_line) and not re.search(r"(cpu|memory)", lower_line):
+            pass
+    if "resources:" not in lower and ("deployment" in filename.lower() or "values.yaml" in filename.lower()):
+        findings.append(_finding("OF-HELM-004", "MEDIUM", filename, 1, "Helm workload or values omit explicit resource limits/requests."))
+    return findings
+
+
+def scan_jenkinsfile(filename: str, content: str) -> list[dict[str, Any]]:
+    """Deterministic Jenkins pipeline security findings."""
+    findings: list[dict[str, Any]] = []
+    dangerous = (
+        (r"\b(sh|bat)\s*\([^\n]*(?:curl|wget|base64|eval|sudo)", "OF-JEN-001", "HIGH", "Jenkins pipeline executes a suspicious shell command."),
+        (r"\bwithCredentials\s*\([^\n]*\)[\s\S]{0,120}\b(?:sh|bat)", "OF-JEN-002", "CRITICAL", "Credentials are exposed to a Jenkins shell step; prefer a scoped environment and least privilege."),
+        (r"input\s*\(", "OF-JEN-003", "MEDIUM", "Jenkins pipeline accepts an interactive input; verify it cannot bypass approval."),
+        (r"(?i)(password|token|secret)\s*=\s*[\"'][^\"']+[\"']", "OF-JEN-004", "CRITICAL", "Jenkins pipeline contains a plaintext credential assignment."),
+    )
+    for line_no, line in enumerate(content.splitlines(), start=1):
+        for pattern, rule_id, severity, message in dangerous:
+            if re.search(pattern, line, re.IGNORECASE):
+                findings.append(_finding(rule_id, severity, filename, line_no, message))
     return findings
 
 
@@ -995,10 +1259,16 @@ def scan_artifact(filename: str, content: str) -> list[dict[str, Any]]:
 
     if base == "dockerfile" or base.startswith("dockerfile.") or lower.endswith(".dockerfile"):
         findings.extend(scan_dockerfile(filename, content))
+    elif base == "jenkinsfile" or lower.endswith("/jenkinsfile") or lower.endswith(".jenkinsfile"):
+        findings.extend(scan_jenkinsfile(filename, content))
+    elif "helm" in lower or base in {"values.yaml", "chart.yaml"}:
+        findings.extend(scan_helm(filename, content))
     elif lower.endswith(".tf") or lower.endswith(".tfvars"):
         findings.extend(scan_terraform(filename, content))
     elif ".github/workflows/" in lower and (lower.endswith(".yml") or lower.endswith(".yaml")):
         findings.extend(scan_github_actions(filename, content))
+    elif base == ".gitlab-ci.yml":
+        findings.extend(scan_gitlab_ci(filename, content))
     elif lower.endswith(".yml") or lower.endswith(".yaml"):
         if "apiversion:" in content.lower() and "kind:" in content.lower():
             findings.extend(scan_k8s_yaml(filename, content))

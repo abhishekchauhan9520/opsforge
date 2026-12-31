@@ -1,5 +1,8 @@
-"""Sarvam AI /v2 gateway wrapping OpenAI SDK (chat/embed) and native SarvamAI SDK (decisions)."""
+"""Optional Sarvam AI /v2 adapter and shared ledger helpers.
 
+This module is safe to import without Sarvam credentials.
+SarvamGateway and SarvamProvider are initialized only when explicitly configured.
+"""
 from __future__ import annotations
 
 import logging
@@ -12,9 +15,8 @@ from collections.abc import Callable
 from typing import Any
 
 from dotenv import load_dotenv
-from openai import OpenAI
-from sarvamai import SarvamAI
 
+from core.budget import DailyBudgetTracker
 from core.state import LedgerEntry, OpsState
 
 logger = logging.getLogger(__name__)
@@ -145,9 +147,42 @@ def is_retryable_error(exc: BaseException) -> bool:
     return False
 
 
-class SarvamGateway:
-    """Per-instance Sarvam AI /v2 client with typed retries and thread-safe INR ledger."""
+class _LazySarvamClient:
+    """Lazily import and cache Sarvam SDK clients only when configured."""
+    def __init__(self, api_key: str) -> None:
+        self._api_key = api_key
+        self._openai_client: Any | None = None
+        self._sarvam_client: Any | None = None
 
+    @property
+    def openai(self) -> Any:
+        if self._openai_client is None:
+            from openai import OpenAI  # lazy, only when used
+            self._openai_client = OpenAI(
+                base_url="https://api.sarvam.ai/v2",
+                api_key=self._api_key,
+                timeout=65.0,
+                max_retries=0,
+            )
+        return self._openai_client
+
+    @property
+    def sarvam(self) -> Any:
+        if self._sarvam_client is None:
+            from sarvamai import SarvamAI  # lazy, only when used
+            self._sarvam_client = SarvamAI(
+                api_subscription_key=self._api_key,
+                timeout=65.0,
+            )
+        return self._sarvam_client
+
+
+class SarvamGateway:
+    """Per-instance Sarvam AI /v2 client with typed retries and thread-safe INR ledger.
+
+    This class is an optional adapter. It does not import hosted SDKs at module level.
+    Instantiate only when SARVAM_API_KEY (or explicit api_key) is available.
+    """
     BASE_URL = "https://api.sarvam.ai/v2"
     TIMEOUT_SECONDS = 65.0
 
@@ -159,32 +194,31 @@ class SarvamGateway:
         max_retries: int = 4,
         base_backoff: float = 0.5,
         sleep_fn: Callable[[float], None] = time.sleep,
+        budget_tracker: DailyBudgetTracker | None = None,
     ) -> None:
-        if api_key is None and (openai_client is None or sarvam_client is None):
+        if api_key is None:
             load_dotenv(override=False)
             api_key = os.getenv("SARVAM_API_KEY", "").strip()
             if not api_key:
                 raise RuntimeError(
-                    "SARVAM_API_KEY not found in environment or .env file."
+                    "SARVAM_API_KEY not found in environment or .env file. "
+                    "This optional adapter requires explicit configuration."
                 )
 
-        self._api_key = api_key or ""
+        self._api_key = api_key
         self._lock = threading.Lock()
         self._ledger: list[LedgerEntry] = []
         self._max_retries = max_retries
         self._base_backoff = base_backoff
         self._sleep_fn = sleep_fn
-
-        self._openai = openai_client or OpenAI(
-            base_url=self.BASE_URL,
-            api_key=self._api_key,
-            timeout=self.TIMEOUT_SECONDS,
-            max_retries=0,  # Typed retries are managed strictly by this gateway.
-        )
-        self._sarvam = sarvam_client or SarvamAI(
-            api_subscription_key=self._api_key,
-            timeout=self.TIMEOUT_SECONDS,
-        )
+        self._budget = budget_tracker
+        self._lazy = _LazySarvamClient(api_key)
+        # Preserve injected clients for tests and custom embeddings/adapters.
+        # This also avoids loading hosted SDK internals during offline calls.
+        if openai_client is not None:
+            self._lazy._openai_client = openai_client
+        if sarvam_client is not None:
+            self._lazy._sarvam_client = sarvam_client
 
     def get_ledger(self) -> list[LedgerEntry]:
         """Return a snapshot copy of this gateway instance's ledger."""
@@ -196,8 +230,12 @@ class SarvamGateway:
             self._ledger.append(entry)
             if state is not None:
                 state.ledger.append(entry)
+        if self._budget is not None and entry.estimated_inr > 0:
+            self._budget.record_spend(entry.estimated_inr)
 
     def _call_with_retry(self, fn: Callable[[], Any], op_name: str) -> Any:
+        if self._budget is not None:
+            self._budget.check_available()
         last_exc: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -276,7 +314,7 @@ class SarvamGateway:
 
         t0 = time.perf_counter()
         resp = self._call_with_retry(
-            lambda: self._openai.chat.completions.create(**kwargs),
+            lambda: self._lazy.openai.chat.completions.create(**kwargs),
             op_name=f"chat_v2[{agent}:{model}]",
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -323,13 +361,7 @@ class SarvamGateway:
         ops_state: OpsState | None = None,
         images: list[str] | None = None,
     ) -> Any:
-        """Call Sarvam native client.decisions.create (sarvam-prism or clef on /v2/systemone).
-
-        Enforces:
-        - Never pass images to sarvam-prism (text-only).
-        - For clef, accept base64 data:image/...;base64,... URIs only (never remote URLs).
-        - Conservative <32,768 token pre-check per question before sending.
-        """
+        """Call Sarvam native client.decisions.create (sarvam-prism or clef on /v2/systemone)."""
         if images:
             if model == "sarvam-prism":
                 raise ValueError("sarvam-prism is text-only; never pass images to sarvam-prism.")
@@ -356,14 +388,14 @@ class SarvamGateway:
 
         t0 = time.perf_counter()
         resp = self._call_with_retry(
-            lambda: self._sarvam.decisions.create(
+            lambda: self._lazy.sarvam.decisions.create(
                 model=model,
                 state=state_payload,
                 questions=questions,
                 request_options=req_options,
             )
             if req_options is not None
-            else self._sarvam.decisions.create(
+            else self._lazy.sarvam.decisions.create(
                 model=model,
                 state=state_payload,
                 questions=questions,
@@ -400,17 +432,13 @@ class SarvamGateway:
         agent: str = "memory",
         state: OpsState | None = None,
     ) -> list[list[float]] | None:
-        """Compute embeddings via Sarvam /v2 embeddings endpoint.
-
-        Records input_tokens and INR cost in the ledger. Gracefully returns None
-        if the endpoint is unsupported or fails so missions never crash.
-        """
+        """Compute embeddings via Sarvam /v2 embeddings endpoint."""
         if not texts:
             return []
         t0 = time.perf_counter()
         try:
             resp = self._call_with_retry(
-                lambda: self._openai.embeddings.create(model=model, input=texts),
+                lambda: self._lazy.openai.embeddings.create(model=model, input=texts),
                 op_name=f"embed[{agent}:{model}]",
             )
         except Exception as exc:
@@ -452,3 +480,113 @@ class SarvamGateway:
         if len(vectors) != len(texts):
             return None
         return vectors
+
+    def stt(
+        self,
+        *,
+        audio_bytes: bytes,
+        filename: str = "command.wav",
+        mode: str = "codemix",
+        language_code: str = "unknown",
+        include_word_timestamps: bool = True,
+        keyterms: list[str] | None = None,
+        state: OpsState | None = None,
+        estimated_inr: float = 0.25,
+    ) -> dict[str, Any]:
+        """Gateway-managed saaras:v4 STT call with retry, masking, and daily budget accounting."""
+        from core.voice import STT_MODEL, transcribe_voice_command
+
+        t0 = time.perf_counter()
+        result = self._call_with_retry(
+            lambda: transcribe_voice_command(
+                audio_bytes,
+                self._lazy.sarvam,
+                filename=filename,
+                mode=mode,
+                language_code=language_code,
+                include_word_timestamps=include_word_timestamps,
+                keyterms=keyterms,
+            ),
+            op_name=f"stt[voice:{STT_MODEL}]",
+        )
+        self._record_entry(
+            state,
+            LedgerEntry(
+                mission_id=state.mission_id if state is not None else "",
+                agent="voice_stt",
+                model=STT_MODEL,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                estimated_inr=round(estimated_inr, 6),
+            ),
+        )
+        return result
+
+    def dictate(
+        self,
+        *,
+        audio_bytes: bytes,
+        filename: str = "note.wav",
+        language_code: str = "en-IN",
+        state: OpsState | None = None,
+        estimated_inr: float = 0.25,
+    ) -> dict[str, Any]:
+        """Gateway-managed dictate-v1-2026-11-05 call with retry and daily budget accounting."""
+        from core.voice import DICTATE_MODEL, dictate_postmortem_note
+
+        t0 = time.perf_counter()
+        result = self._call_with_retry(
+            lambda: dictate_postmortem_note(
+                audio_bytes,
+                self._lazy.sarvam,
+                filename=filename,
+                language_code=language_code,
+            ),
+            op_name=f"dictate[voice:{DICTATE_MODEL}]",
+        )
+        self._record_entry(
+            state,
+            LedgerEntry(
+                mission_id=state.mission_id if state is not None else "",
+                agent="voice_dictate",
+                model=DICTATE_MODEL,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                estimated_inr=round(0.0 if result.get("degraded") else estimated_inr, 6),
+            ),
+        )
+        return result
+
+    def tts(
+        self,
+        *,
+        text: str,
+        language_code: str = "en-IN",
+        speaker: str | None = None,
+        enable_preprocessing: bool = True,
+        state: OpsState | None = None,
+    ) -> bytes:
+        """Gateway-managed bulbul:v4-flash TTS call with retry and daily budget accounting."""
+        from core.voice import TTS_MODEL, synthesize_p0_briefing
+
+        t0 = time.perf_counter()
+        wav_bytes = self._call_with_retry(
+            lambda: synthesize_p0_briefing(
+                text,
+                self._lazy.sarvam,
+                language_code=language_code,
+                speaker=speaker,
+                enable_preprocessing=enable_preprocessing,
+            ),
+            op_name=f"tts[briefing:{TTS_MODEL}]",
+        )
+        est_cost = round((len(text) / 1000.0) * 1.50, 6)
+        self._record_entry(
+            state,
+            LedgerEntry(
+                mission_id=state.mission_id if state is not None else "",
+                agent="voice_tts",
+                model=TTS_MODEL,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                estimated_inr=est_cost,
+            ),
+        )
+        return wav_bytes

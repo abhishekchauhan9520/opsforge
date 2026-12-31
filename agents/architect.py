@@ -6,7 +6,6 @@ import time
 from typing import Any
 
 from agents._json_utils import extract_message_content, normalize_posix_text, parse_json_4layer
-from core.client import SarvamGateway
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import redact_sensitive_text, validate_artifact_path
 
@@ -46,7 +45,7 @@ def _extract_valid_files(parsed: dict[str, Any]) -> tuple[dict[str, str], list[s
     return valid, rejected
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Execute Architect worker agent and populate state.artifacts."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1

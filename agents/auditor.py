@@ -7,7 +7,6 @@ import time
 from typing import Any
 
 from agents._json_utils import hash_artifacts, make_nonce_fence
-from core.client import SarvamGateway
 from core.gate import INDIC_CONFIDENCE_NOTE, evaluate_dual_gate
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import neutralize_prompt_injection, redact_sensitive_text, scan_all_artifacts
@@ -117,7 +116,7 @@ def compute_hybrid_gate(
     return "HUMAN_REVIEW", ["did not meet strict AUTO_APPROVE criteria"]
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Execute Auditor worker agent: run deterministic scanners + Prism hybrid gate."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1

@@ -7,7 +7,6 @@ import time
 from typing import Any
 
 from agents._json_utils import extract_message_content
-from core.client import SarvamGateway
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import redact_sensitive_text
 
@@ -31,7 +30,7 @@ def _build_system_prompt(language: str) -> str:
     )
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Execute Comms worker agent using sarvam-105b (reasoning_effort=None, falling back to 'low')."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1

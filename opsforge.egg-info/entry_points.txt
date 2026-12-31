@@ -1,0 +1,3 @@
+[console_scripts]
+opsforge = cli:main
+opsforge-smoke = smoke_test:main

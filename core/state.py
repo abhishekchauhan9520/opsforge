@@ -65,10 +65,71 @@ class LedgerEntry:
 
 
 @dataclass
+class MissionTask:
+    """Typed executable unit within a mission DAG."""
+
+    task_id: str = field(default_factory=lambda: new_id("task"))
+    assigned_agent: str = ""
+    responsibility: str = ""
+    input_refs: list[str] = field(default_factory=list)
+    output_refs: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    required_capabilities: list[str] = field(default_factory=list)
+    tool_requirements: list[str] = field(default_factory=list)
+    risk_level: str = "low"
+    approval_required: bool = False
+    timeout_seconds: int = 300
+    retry_limit: int = 0
+    idempotency_key: str = ""
+    completion_criteria: list[str] = field(default_factory=list)
+    result_status: str = "pending"
+    evidence_refs: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MissionPlan:
+    """Typed plan that describes mission scope and task dependencies."""
+
+    plan_id: str = field(default_factory=lambda: new_id("plan"))
+    objective: str = ""
+    project_id: str = ""
+    repository_scope: list[str] = field(default_factory=list)
+    supported_task_types: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
+    missing_information: list[str] = field(default_factory=list)
+    tasks: list[MissionTask] = field(default_factory=list)
+    estimated_complexity: str = "medium"
+    risk_classification: str = "low"
+    approval_requirements: list[str] = field(default_factory=list)
+    completion_criteria: list[str] = field(default_factory=list)
+    resource_budget_estimate: dict[str, float] = field(default_factory=dict)
+    recovery_strategy: str = ""
+    human_review_status: str = "not_required"
+
+
+MISSION_LIFECYCLE_STATES = {
+    "CREATED",
+    "VALIDATING_INPUT",
+    "PLANNING",
+    "RUNNING",
+    "WAITING_FOR_APPROVAL",
+    "WAITING_FOR_MODEL",
+    "WAITING_FOR_TOOL",
+    "VALIDATING",
+    "COMPLETED",
+    "FAILED",
+    "CANCELLED",
+    "BUDGET_EXHAUSTED",
+    "RECOVERY_REQUIRED",
+}
+
+
+@dataclass
 class OpsState:
     """Mutable shared state for a single OpsForge mission."""
 
     mission_id: str = field(default_factory=lambda: new_id("mission"))
+    org_id: str = "default"
     user_goal: str = ""
     language: str = "English"
     cloud_target: str = "AWS"
@@ -80,6 +141,7 @@ class OpsState:
     rca: dict[str, Any] = field(default_factory=dict)
     runbook: str = ""
     judge_report: dict[str, Any] = field(default_factory=dict)
+    reviewer_decisions: list[dict[str, Any]] = field(default_factory=list)
     messages: list[AgentMessage] = field(default_factory=list)
     trace: list[TraceEvent] = field(default_factory=list)
     ledger: list[LedgerEntry] = field(default_factory=list)
@@ -88,8 +150,16 @@ class OpsState:
     max_remediation_rounds: int = 3
     max_steps: int = 10  # Counts WORKER agent executions only (excludes Supervisor & Meta-Judge).
     max_inr: float = 5.00
+    lifecycle_state: str = "CREATED"
+    cancelled: bool = False
+    recovery_required: bool = False
+    plan: MissionPlan | None = None
+    evidence_refs: list[str] = field(default_factory=list)
+    task_results: dict[str, dict[str, Any]] = field(default_factory=dict)
     done: bool = False
     halt_reason: str = ""
+    autonomy_level: str = "L2"
+    pending_approvals: list[dict[str, Any]] = field(default_factory=list)
 
     def total_inr(self) -> float:
         """Return total estimated INR spend across all ledger entries."""

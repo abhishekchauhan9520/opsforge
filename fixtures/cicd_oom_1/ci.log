@@ -1,0 +1,4 @@
+2026-12-25T12:00:00Z runner: pytest failed
+2026-12-25T12:00:01Z pod/payments-worker OOMKilled Exit Code 137
+2026-12-25T12:00:02Z container terminated due to memory limit
+2026-12-25T12:00:03Z back-off restarting failed container

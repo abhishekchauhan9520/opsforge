@@ -6,7 +6,6 @@ import time
 from typing import Any
 
 from agents._json_utils import hash_artifacts
-from core.client import SarvamGateway
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import redact_sensitive_text
 
@@ -92,12 +91,44 @@ def _deterministic_fallback(state: OpsState) -> str:
     return "comms"
 
 
+def _flag_unaudited_patches_if_needed(state: OpsState, reason: str) -> None:
+    """Force HUMAN_REVIEW if a cap halts the mission immediately after architect/remediator."""
+    if _last_worker_agent(state) in {"architect", "remediator"} and state.artifacts:
+        already_flagged = (
+            bool(state.gate_history)
+            and state.gate_history[-1].get("decision") == "HUMAN_REVIEW"
+            and state.gate_history[-1].get("unaudited_halt") is True
+        )
+        if not already_flagged:
+            state.gate_history.append(
+                {
+                    "round": state.remediation_round,
+                    "decision": "HUMAN_REVIEW",
+                    "unaudited_halt": True,
+                    "reasons": [f"unaudited changes at halt: {reason}"],
+                    "escalation_reasons": [f"unaudited changes at halt: {reason}"],
+                    "critical_count": sum(
+                        1 for f in state.static_findings if f.get("severity") == "CRITICAL"
+                    ),
+                    "high_count": sum(
+                        1 for f in state.static_findings if f.get("severity") == "HIGH"
+                    ),
+                    "total_findings": len(state.static_findings),
+                    "artifact_hash": hash_artifacts(state.artifacts),
+                }
+            )
+
+
 def _apply_pre_guards(state: OpsState) -> tuple[str | None, str]:
     """Hard deterministic pre-call guards that bypass Prism entirely."""
     if state.worker_steps >= state.max_steps:
-        return "finish", f"worker_steps ({state.worker_steps}) >= max_steps ({state.max_steps})"
+        reason = f"worker_steps ({state.worker_steps}) >= max_steps ({state.max_steps})"
+        _flag_unaudited_patches_if_needed(state, reason)
+        return "finish", reason
     if state.total_inr() >= state.max_inr:
-        return "finish", f"total_inr ({state.total_inr():.4f}) >= max_inr ({state.max_inr:.4f})"
+        reason = f"total_inr ({state.total_inr():.4f}) >= max_inr ({state.max_inr:.4f})"
+        _flag_unaudited_patches_if_needed(state, reason)
+        return "finish", reason
     if state.runbook:
         return "finish", "runbook already generated; finishing mission"
     if _last_worker_agent(state) == "comms":
@@ -140,7 +171,7 @@ def _apply_post_guards(state: OpsState, chosen: str) -> tuple[str, str]:
     return chosen, ""
 
 
-def route(state: OpsState, gateway: SarvamGateway) -> tuple[str, TraceEvent]:
+def route(state: OpsState, gateway: Any) -> tuple[str, TraceEvent]:
     """Choose the next agent via deterministic guards + Sarvam Prism."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1
@@ -206,8 +237,11 @@ def route(state: OpsState, gateway: SarvamGateway) -> tuple[str, TraceEvent]:
 
     note = f"prism raw_choice={raw_choice} p={raw_prob:.3f}"
     if raw_prob < MIN_PRISM_CONFIDENCE:
-        chosen = _deterministic_fallback(state)
-        note += f" < {MIN_PRISM_CONFIDENCE}; fallback->{chosen}"
+        fb = _deterministic_fallback(state)
+        chosen, guard_note = _apply_post_guards(state, fb)
+        note += f" < {MIN_PRISM_CONFIDENCE}; fallback->{fb}"
+        if guard_note:
+            note += f"; {guard_note}->{chosen}"
     else:
         chosen, guard_note = _apply_post_guards(state, raw_choice)
         if guard_note:

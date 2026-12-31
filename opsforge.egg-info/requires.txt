@@ -1,0 +1,14 @@
+python-dotenv
+pyyaml>=6.0
+streamlit>=1.40
+fastapi>=0.115
+sse-starlette>=2.0
+
+[dev]
+pytest
+pytest-mock
+ruff
+
+[hosted]
+openai
+sarvamai==0.1.52

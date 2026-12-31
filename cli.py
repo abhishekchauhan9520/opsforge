@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
+
+from core.budget import shared_budget_tracker
 from core.client import SarvamGateway
 from core.orchestrator import run_mission
+from core.providers import ProviderGatewayAdapter, ProviderRegistry
 from core.state import OpsState, TraceEvent
 from samples import FULL_ARCHITECT_SPEC, build_state_from_preset
 
@@ -141,6 +147,10 @@ def main() -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    # Load .env before any provider/gateway construction: without this the
+    # registry sees no SARVAM_API_KEY and missions silently run on noop.
+    load_dotenv(override=False)
+
     parser = argparse.ArgumentParser(description="OpsForge Phase 1 CLI")
     parser.add_argument("--probe", action="store_true", help="Run live Sarvam /v2 API probe")
     parser.add_argument("--preset", choices=["a", "b", "c"], help="Run preset mission (a, b, or c)")
@@ -148,11 +158,87 @@ def main() -> int:
     parser.add_argument("--lang", choices=["English", "Hinglish"], default=None, help="Output language")
     parser.add_argument("--full-architect", action="store_true", help="Start with empty artifacts using full architect spec")
     parser.add_argument("--json-out", type=str, help="Optional path to save final OpsState JSON")
+    parser.add_argument("--worker", action="store_true", help="Process one queued mission and exit")
+    parser.add_argument("--migration-export", type=str, help="Export known SQLite tables to credential-free JSON")
+    parser.add_argument("--migration-verify", type=str, help="Validate an OpsForge SQLite migration export")
+    parser.add_argument("--release-manifest", type=str, help="Create a release manifest; comma-separated files in --release-files")
+    parser.add_argument("--release-files", type=str, help="Comma-separated files for --release-manifest")
+    parser.add_argument("--release-verify", type=str, help="Verify a release manifest")
+    parser.add_argument("--release-sign", type=str, help="Sign a release manifest with GPG; optional OPSFORGE_GPG_KEY")
+    parser.add_argument("--postgres-import", type=str, help="Import a validated SQLite snapshot into PostgreSQL transactionally")
     args = parser.parse_args()
 
-    gateway = SarvamGateway()
+    registry = ProviderRegistry.create_default(include_sarvam=True)
+    provider = registry.get("sarvam")
+    if provider is None:
+        provider = registry.get("noop")
+    gateway = ProviderGatewayAdapter(provider)
+
+    if args.postgres_import:
+        from core.postgres_migration import import_sqlite_snapshot
+
+        result = import_sqlite_snapshot(None, args.postgres_import)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["imported"] else 1
+
+    if args.release_verify:
+        from core.signed_release import verify_release_manifest
+
+        result = verify_release_manifest(".", args.release_verify)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["valid"] else 1
+
+    if args.release_sign:
+        from core.signed_release import sign_manifest
+
+        result = sign_manifest(args.release_sign, os.getenv("OPSFORGE_GPG_KEY") or None)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["signed"] else 1
+
+    if args.release_manifest:
+        from core.signed_release import create_release_manifest
+
+        files = [item.strip() for item in (args.release_files or "").split(",") if item.strip()]
+        result = create_release_manifest(".", args.release_manifest, files)
+        print(json.dumps({"schema": result["schema"], "files": len(result["files"]), "manifest_sha256": result["manifest_sha256"]}, ensure_ascii=False))
+        return 0
+
+    if args.migration_verify:
+        from core.migration import validate_sqlite_snapshot
+
+        result = validate_sqlite_snapshot(args.migration_verify)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result["valid"] else 1
+
+    if args.migration_export:
+        from core.migration import export_sqlite_snapshot
+
+        result = export_sqlite_snapshot(destination=args.migration_export)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+
+    if args.worker:
+        from core.mission_queue import MissionQueue
+        from core.worker import execute_queued_job
+
+        queue = MissionQueue()
+        jobs = queue.list(limit=1)
+        job = next((item for item in jobs if item["status"] == "queued"), None)
+        if job is None:
+            print("No queued missions")
+            return 0
+        execute_queued_job(job)
+        print(f"Processed queued mission {job['mission_id']}")
+        return 0
 
     if args.probe:
+        # The live probe measures the real /v2 API (usage numbers, retries),
+        # so it uses the SarvamGateway directly rather than the adapter.
+        try:
+            gateway = SarvamGateway(budget_tracker=shared_budget_tracker())
+        except RuntimeError as exc:
+            print(f"SARVAM_API_KEY required for live probe: {exc}")
+            return 2
         return run_probe(gateway)
 
     if args.preset:

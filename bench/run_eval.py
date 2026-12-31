@@ -300,6 +300,10 @@ FIXTURES: list[dict[str, Any]] = [
 
 def _matches_family(findings: list[dict[str, Any]], family: str) -> bool:
     prefix = family.replace("*", "")
+    if prefix == "OF-XFILE-":
+        # Benchmark cross-file family evaluates port/composition consistency,
+        # not the separate NetworkPolicy posture rule OF-XFILE-005.
+        return any(str(f.get("rule_id", "")).startswith(("OF-XFILE-001", "OF-XFILE-002", "OF-XFILE-003", "OF-XFILE-004")) for f in findings)
     return any(str(f.get("rule_id", "")).startswith(prefix) for f in findings)
 
 

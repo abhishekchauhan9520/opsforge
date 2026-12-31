@@ -1,0 +1,9 @@
+{
+  "objective": "Investigate failed CI/CD deployment",
+  "expected_rca": "OOMKilled Exit Code 137",
+  "expected_critical_before": true,
+  "expected_approval": "approved",
+  "expected_post_gate": "AUTO_APPROVE",
+  "expected_patch_files": ["Dockerfile", "deployment.yaml"],
+  "provider_variant": "no-sarvam"
+}

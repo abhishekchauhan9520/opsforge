@@ -82,6 +82,7 @@ def build_pr_bundle_zip(state: OpsState) -> bytes:
         "total_redactions": state.total_redactions(),
         "gate_history": state.gate_history,
         "static_findings": state.static_findings,
+        "reviewer_decisions": state.reviewer_decisions,
         "rca": state.rca,
         "judge_report": state.judge_report,
     }

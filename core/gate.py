@@ -12,7 +12,6 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from core.client import SarvamGateway
 from core.state import OpsState
 
 INDIC_CONFIDENCE_NOTE = (
@@ -238,7 +237,7 @@ def evaluate_dual_gate(
     *,
     state_payload: str,
     findings: list[dict[str, Any]],
-    gateway: SarvamGateway,
+    gateway: Any,
     ops_state: OpsState | None = None,
     threshold: float = 0.90,
     blast_radius_context: str = "",

@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from core.budget import shared_budget_tracker
 from core.client import SarvamGateway
 from core.orchestrator import run_mission
 from core.state import OpsState, TraceEvent
@@ -69,7 +70,7 @@ def main() -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     ts = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
-    gateway = SarvamGateway()
+    gateway = SarvamGateway(budget_tracker=shared_budget_tracker())
     all_results: dict[str, Any] = {}
     failures: list[str] = []
 

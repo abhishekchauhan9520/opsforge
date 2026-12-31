@@ -1,0 +1,17 @@
+{
+  "annotations": {"list": []},
+  "editable": true,
+  "graphTooltip": 1,
+  "panels": [
+    {"datasource":{"type":"prometheus","uid":"prometheus"},"fieldConfig":{"defaults":{},"overrides":[]},"gridPos":{"h":6,"w":8,"x":0,"y":0},"id":1,"targets":[{"editorMode":"code","expr":"opsforge_missions_saved","refId":"A"}],"title":"Saved Missions","type":"stat"},
+    {"datasource":{"type":"prometheus","uid":"prometheus"},"fieldConfig":{"defaults":{"unit":"currencyINR","min":0},"overrides":[]},"gridPos":{"h":6,"w":8,"x":8,"y":0},"id":2,"targets":[{"editorMode":"code","expr":"opsforge_daily_spend_inr","refId":"A"}],"title":"Daily Spend (INR)","type":"gauge"},
+    {"datasource":{"type":"prometheus","uid":"prometheus"},"fieldConfig":{"defaults":{"unit":"currencyINR","min":0},"overrides":[]},"gridPos":{"h":6,"w":8,"x":16,"y":0},"id":3,"targets":[{"editorMode":"code","expr":"opsforge_daily_cap_inr","refId":"A"}],"title":"Daily Cap (INR)","type":"stat"}
+  ],
+  "refresh":"15s",
+  "schemaVersion": 39,
+  "tags":["opsforge","ga"],
+  "title":"OpsForge Production",
+  "timezone":"browser",
+  "uid":"opsforge-production",
+  "version":1
+}

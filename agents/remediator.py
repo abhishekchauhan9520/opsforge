@@ -9,7 +9,8 @@ from typing import Any
 import yaml
 
 from agents._json_utils import extract_message_content, normalize_posix_text, parse_json_4layer
-from core.client import SarvamGateway
+from core.approvals import ApprovalRequest, shared_approval_queue
+from core.policy import PolicyKernel
 from core.state import AgentMessage, OpsState, TraceEvent
 from core.tools import (
     compute_unified_diff,
@@ -21,6 +22,45 @@ from core.tools import (
 
 MODEL = "glm5.3-flash"
 MAX_TOOL_TURNS = 2
+
+
+def _approval_request_id(state: OpsState, path: str) -> str:
+    return f"{state.mission_id}:{path}"
+
+
+def _approval_status(state: OpsState, path: str) -> str:
+    """Return the authoritative queue status for this mission+path mutation."""
+    try:
+        record = shared_approval_queue().get(_approval_request_id(state, path))
+    except Exception:
+        return "pending"
+    return str(record.get("status", "pending")) if record else "pending"
+
+
+def _request_approval(state: OpsState, path: str, justification: str) -> str:
+    """Create (idempotently) the scoped approval request and mark the mission waiting."""
+    request_id = _approval_request_id(state, path)
+    queue = shared_approval_queue()
+    if queue.get(request_id) is None:
+        queue.create(
+            ApprovalRequest(
+                request_id=request_id,
+                mission_id=state.mission_id,
+                task_id=f"remediate:{path}",
+                operation=f"remediate:{path}",
+                scope=[path],
+                autonomy_level=state.autonomy_level,
+                risk_class="high",
+                impact="isolated artifact mutation",
+                validation_evidence=[justification[:500]],
+                org_id=getattr(state, "org_id", "default") or "default",
+            )
+        )
+    if not any(item.get("request_id") == request_id for item in state.pending_approvals):
+        state.pending_approvals.append(
+            {"request_id": request_id, "path": path, "operation": f"remediate:{path}"}
+        )
+    return request_id
 
 REMEDIATOR_TOOLS = [
     "scan_secrets",
@@ -50,13 +90,23 @@ Ensure Terraform restricts 0.0.0.0/0 on sensitive ports, enables encryption, avo
 Ensure GitHub Actions has explicit permissions: (e.g. contents: read), pins actions to a 40-char hex SHA (e.g. actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683), and moves untrusted github.event.* expressions into env: variables rather than direct interpolation inside run:."""
 
 
+_FORBIDDEN_PATCH_PLACEHOLDERS = (
+    "[REDACTED_",
+    "[NEUTRALIZED_UNTRUSTED_INSTRUCTION]",
+)
+
+
 def check_patch_safety(
     filename: str,
     old_text: str,
     new_text: str,
     justification: str = "",
 ) -> tuple[bool, str]:
-    """Validate patched file against >80% line deletion guard and YAML syntax validity."""
+    """Validate patched file against placeholder leakage, >80% line deletion, and YAML syntax."""
+    for marker in _FORBIDDEN_PATCH_PLACEHOLDERS:
+        if marker in new_text:
+            return False, f"blocked placeholder token {marker!r} inside patched file"
+
     old_lines = [ln for ln in old_text.splitlines() if ln.strip()]
     new_lines = [ln for ln in new_text.splitlines() if ln.strip()]
     if len(old_lines) >= 5:
@@ -73,7 +123,7 @@ def check_patch_safety(
     return True, ""
 
 
-def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
+def run(state: OpsState, gateway: Any) -> TraceEvent:
     """Execute Remediator worker agent with up to 2 inner scan_* verification tool turns."""
     t0 = time.perf_counter()
     step = len(state.trace) + 1
@@ -184,9 +234,11 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
     state.remediation_round += 1
     applied_files: list[str] = []
     rejected_files: list[str] = []
+    approval_needed: list[str] = []
 
     if parsed and isinstance(parsed.get("patched_files"), dict):
         justification = str(parsed.get("justification", ""))
+        policy = PolicyKernel(default_autonomy=state.autonomy_level)
         for raw_path, new_content in parsed["patched_files"].items():
             if not isinstance(new_content, str):
                 continue
@@ -204,6 +256,31 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
             if not safe:
                 rejected_files.append(f"{clean_path}: {reason}")
                 continue
+
+            # Execution-layer policy enforcement: the kernel, not the UI, decides
+            # whether this mutation may be applied at the mission's autonomy level.
+            decision = policy.evaluate(
+                operation=f"remediate:{clean_path}",
+                mutating=True,
+                autonomy_level=state.autonomy_level,
+                scope_paths=[clean_path],
+                approval_granted=_approval_status(state, clean_path) == "approved",
+                budget_exhausted=state.total_inr() >= state.max_inr,
+                cancelled=state.cancelled,
+            )
+            if decision.decision == "BLOCK":
+                rejected_files.append(
+                    f"{clean_path}: policy blocked ({'; '.join(decision.reasons)})"
+                )
+                continue
+            if decision.decision == "BUDGET_EXHAUSTED":
+                rejected_files.append(f"{clean_path}: budget exhausted")
+                continue
+            if decision.decision == "HUMAN_REVIEW":
+                request_id = _request_approval(state, clean_path, justification)
+                approval_needed.append(f"{clean_path} -> {request_id}")
+                continue
+
             diff_text = compute_unified_diff(clean_path, old_text, normalized_new)
             if diff_text:
                 state.artifacts[clean_path] = normalized_new
@@ -215,16 +292,21 @@ def run(state: OpsState, gateway: SarvamGateway) -> TraceEvent:
                     }
                 )
                 applied_files.append(clean_path)
+                state.pending_approvals = [
+                    item for item in state.pending_approvals if item.get("path") != clean_path
+                ]
 
     note = f"round={state.remediation_round} patched={applied_files}"
     if rejected_files:
         note += f" rejected={rejected_files}"
+    if approval_needed:
+        note += f" awaiting_approval={approval_needed}"
 
     ev = TraceEvent(
         step=step,
         agent="remediator",
         action=f"remediate_r{state.remediation_round}",
-        status="ok" if applied_files else "warn",
+        status="ok" if applied_files else ("approval_required" if approval_needed else "warn"),
         tool_calls=tools_used,
         latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
         estimated_inr=round(state.total_inr() - cost_before, 8),
