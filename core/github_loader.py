@@ -79,7 +79,10 @@ def extract_safe_repo_files(
             except ValueError:
                 continue
 
-            raw = zf.read(info)
+            with zf.open(info) as member:
+                raw = member.read(max_single_file_bytes + 1)
+            if len(raw) > max_single_file_bytes:
+                continue
             if b"\x00" in raw:
                 # Skip binary files
                 continue
