@@ -175,7 +175,7 @@ def test_webhook_fails_closed_when_postgresql_backend_is_selected(
     response = _post_event(client, _payload())
 
     assert response.status_code == 503
-    assert "PostgreSQL identity/project bridge" in response.json()["detail"]
+    assert "project-registry and queue adapters" in response.json()["detail"]
     assert queue.list() == []
 
 
