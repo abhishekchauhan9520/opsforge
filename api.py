@@ -531,6 +531,9 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
             detail="GitHub webhook integration is not configured",
         )
 
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
     body = await request.body()
     if len(body) > MAX_WEBHOOK_BODY_BYTES:
         raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
