@@ -95,6 +95,12 @@ persisted and deduplicated across API processes.
   private repository token is reported as a failed mission with a redacted
   diagnostic reason.
 
+GitHub Actions intake currently requires `OPSFORGE_DB_BACKEND=sqlite` so
+the authentication store, project registry, queue, delivery ledger, and
+SQLAlchemy durable mission tables share one SQLite database. The endpoint
+returns HTTP 503 when PostgreSQL is configured; enabling it there requires a
+PostgreSQL-native identity adapter and project-registry bridge first.
+
 The API and worker must use the same `OPSFORGE_DB` path. Keep the shared
 database and its backup under the same operational controls as the other
 OpsForge tenant data.
