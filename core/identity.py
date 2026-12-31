@@ -348,7 +348,7 @@ class IdentityStore:
             ).fetchone()
             if existing is None:
                 membership_digest = hashlib.sha256(
-                    f"{membership_org}:{membership_user}".encode("utf-8")
+                    f"{membership_org}:{membership_user}".encode()
                 ).hexdigest()[:24]
                 db.execute(
                     """
