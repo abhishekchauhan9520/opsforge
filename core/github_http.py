@@ -53,8 +53,11 @@ class OriginAwareRedirectHandler(urllib.request.HTTPRedirectHandler):
             return None
 
         if self._origin(request.full_url) != self._origin(new_url):
-            for header in self._SENSITIVE_HEADERS:
-                redirected.remove_header(header)
+            sensitive = {header.lower() for header in self._SENSITIVE_HEADERS}
+            for header_store in (redirected.headers, redirected.unredirected_hdrs):
+                for existing_header in tuple(header_store):
+                    if existing_header.lower() in sensitive:
+                        header_store.pop(existing_header, None)
         return redirected
 
 
