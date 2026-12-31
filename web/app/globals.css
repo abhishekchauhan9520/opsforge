@@ -117,14 +117,14 @@ td { color:#bcc5d1; }
 
 
 /* Organization budget controls */
-.muted { color:var(--muted-foreground); font-size:12px; line-height:1.6; }
+.muted { color:#8d98a8; font-size:12px; line-height:1.6; }
 .button-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
 .button-row button,.button-row a { text-decoration:none; }
 .primary { min-height:36px; border:1px solid var(--emerald); border-radius:7px; background:var(--emerald); color:#07110a; padding:0 14px; font-size:12px; font-weight:700; }
 .primary:disabled,.secondary:disabled { opacity:.55; cursor:not-allowed; }
 .stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:12px; margin-top:20px; }
 .stat-grid>div { min-width:0; border:1px solid var(--line); border-radius:7px; background:#0d1117; padding:13px; }
-.stat-grid small { display:block; color:var(--muted-foreground); font:10px monospace; letter-spacing:.06em; }
+.stat-grid small { display:block; color:#8d98a8; font:10px monospace; letter-spacing:.06em; }
 .stat-grid strong { display:block; margin-top:8px; color:var(--text); font-size:18px; font-variant-numeric:tabular-nums; }
 .policy-form { display:grid; gap:16px; margin-top:16px; }
 .policy-form label { display:grid; gap:7px; color:#9da7b6; font-size:11px; }
@@ -137,10 +137,10 @@ td { color:#bcc5d1; }
 .policy-card { display:flex; align-items:center; justify-content:space-between; gap:16px; border:1px solid var(--line); border-radius:8px; background:#0d1117; padding:14px; }
 .policy-title { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
 .policy-title h3 { margin:0; color:var(--text); font-size:13px; }
-.policy-card p { margin:8px 0 0; }
-.status-pill { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:999px; padding:4px 8px; color:var(--muted-foreground); font:9px monospace; text-transform:uppercase; letter-spacing:.08em; }
+.policy-card p { margin:8px 0 0; color:#8d98a8; }
+.status-pill { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:999px; padding:4px 8px; color:#8d98a8; font:9px monospace; text-transform:uppercase; letter-spacing:.08em; }
 .status-pill.active { border-color:rgba(81,200,120,.45); color:var(--emerald); background:rgba(81,200,120,.07); }
-.policy-form+ul,.panel>ul { color:var(--muted-foreground); font-size:12px; line-height:1.8; padding-left:20px; }
+.policy-form+ul,.panel>ul { color:#8d98a8; font-size:12px; line-height:1.8; padding-left:20px; }
 @media(max-width:700px) {
   .policy-form-grid { grid-template-columns:1fr; }
   .policy-card { align-items:flex-start; flex-direction:column; }
