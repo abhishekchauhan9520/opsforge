@@ -1,4 +1,4 @@
-"""SQLite-backed project and incident memory for local OpsForge deployments."""
+"""SQLite-backed local project/incident memory, isolated from ORM tables."""
 
 from __future__ import annotations
 
@@ -26,13 +26,41 @@ class SQLiteMemory:
         connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
+    @staticmethod
+    def _table_columns(db: sqlite3.Connection, table_name: str) -> set[str]:
+        return {
+            str(row[1])
+            for row in db.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+
+    @classmethod
+    def _rename_legacy_memory_tables(cls, db: sqlite3.Connection) -> None:
+        """Move the old local-memory schema out of Alembic's ORM table names."""
+        legacy_tables = (
+            ("projects", "memory_projects", {"project_id", "metadata_json"}),
+            ("missions", "memory_missions", {"mission_id", "state_json"}),
+            ("incidents", "memory_incidents", {"incident_id", "fix_commands_json"}),
+        )
+        for old_name, new_name, required_columns in legacy_tables:
+            columns = cls._table_columns(db, old_name)
+            if not columns or not required_columns.issubset(columns):
+                continue
+            new_columns = cls._table_columns(db, new_name)
+            if new_columns:
+                raise RuntimeError(
+                    f"Both legacy {old_name} and namespaced {new_name} tables exist; "
+                    "back up the database and reconcile them before starting OpsForge."
+                )
+            db.execute(f"ALTER TABLE {old_name} RENAME TO {new_name}")
+
     def _initialize(self) -> None:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
+            self._rename_legacy_memory_tables(db)
             db.execute("PRAGMA foreign_keys=ON")
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS projects (
+                CREATE TABLE IF NOT EXISTS memory_projects (
                     project_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -42,20 +70,20 @@ class SQLiteMemory:
             )
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS missions (
+                CREATE TABLE IF NOT EXISTS memory_missions (
                     mission_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
                     objective TEXT NOT NULL,
                     lifecycle_state TEXT NOT NULL,
                     state_json TEXT NOT NULL,
                     created_utc TEXT NOT NULL,
-                    FOREIGN KEY(project_id) REFERENCES projects(project_id)
+                    FOREIGN KEY(project_id) REFERENCES memory_projects(project_id)
                 )
                 """
             )
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS incidents (
+                CREATE TABLE IF NOT EXISTS memory_incidents (
                     incident_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
                     mission_id TEXT NOT NULL,
@@ -69,23 +97,27 @@ class SQLiteMemory:
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     redacted INTEGER NOT NULL DEFAULT 1,
                     FOREIGN KEY(project_id) REFERENCES projects(project_id),
-                    FOREIGN KEY(mission_id) REFERENCES missions(mission_id)
+                    FOREIGN KEY(mission_id) REFERENCES memory_missions(mission_id)
                 )
                 """
             )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_incidents_project ON incidents(project_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_memory_incidents_project ON memory_incidents(project_id)")
             project_columns = {
-                row[1] for row in db.execute("PRAGMA table_info(projects)").fetchall()
+                row[1] for row in db.execute("PRAGMA table_info(memory_projects)").fetchall()
             }
             if "org_id" not in project_columns:
-                db.execute("ALTER TABLE projects ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'")
+                db.execute("ALTER TABLE memory_projects ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'")
             if "github_repository" not in project_columns:
-                db.execute("ALTER TABLE projects ADD COLUMN github_repository TEXT")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_projects_org ON projects(org_id, created_utc)")
+                db.execute("ALTER TABLE memory_projects ADD COLUMN github_repository TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_projects_org "
+                "ON memory_projects(org_id, created_utc)"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_memory_projects_org ON memory_projects(org_id, created_utc)")
             db.execute(
                 """
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_github_repository
-                ON projects(github_repository)
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_projects_github_repository
+                ON memory_projects(github_repository)
                 WHERE github_repository IS NOT NULL
                 """
             )
@@ -131,6 +163,62 @@ class SQLiteMemory:
         owner, name = value.split("/", 1)
         return f"{owner.lower()}/{name.lower()}"
 
+    @staticmethod
+    def _sync_durable_project(
+        db: sqlite3.Connection,
+        *,
+        project_id: str,
+        name: str,
+        metadata: dict[str, Any],
+        org_id: str,
+        now: str,
+    ) -> None:
+        """Mirror a local project into ORM projects when Alembic has installed it."""
+        columns = SQLiteMemory._table_columns(db, "projects")
+        required = {"id", "org_id", "name", "repository_scope", "created_at", "updated_at"}
+        if not required.issubset(columns) or len(project_id) > 64:
+            return
+        organization = db.execute(
+            "SELECT 1 FROM organizations WHERE id=?",
+            (org_id,),
+        ).fetchone()
+        if organization is None:
+            return
+
+        existing = db.execute(
+            "SELECT org_id FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone()
+        if existing is not None and str(existing["org_id"]) != org_id:
+            raise ValueError("durable project_id is already in use by another organization")
+
+        repository_scope = metadata.get("repository_scope", ".")
+        scope_payload = (
+            repository_scope
+            if isinstance(repository_scope, dict)
+            else {"scope": str(repository_scope)}
+        )
+        db.execute(
+            """
+            INSERT INTO projects(
+                id, org_id, name, repository_scope, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                repository_scope=excluded.repository_scope,
+                updated_at=excluded.updated_at
+            WHERE projects.org_id=excluded.org_id
+            """,
+            (
+                project_id,
+                org_id,
+                name,
+                json.dumps(scope_payload, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+
     def upsert_project(
         self,
         project_id: str,
@@ -141,6 +229,8 @@ class SQLiteMemory:
     ) -> None:
         from core.state import utc_now_iso
 
+        if not project_id or len(project_id) > 64:
+            raise ValueError("project_id must contain between 1 and 64 characters")
         clean_metadata = dict(metadata or {})
         github_repository = self.normalize_github_repository(
             str(clean_metadata.get("github_repository", "") or "")
@@ -153,7 +243,7 @@ class SQLiteMemory:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT org_id, github_repository FROM projects WHERE project_id=?",
+                "SELECT org_id, github_repository FROM memory_projects WHERE project_id=?",
                 (project_id,),
             ).fetchone()
             if existing is not None and str(existing["org_id"]) != org_id:
@@ -167,7 +257,7 @@ class SQLiteMemory:
                 if existing is None:
                     db.execute(
                         """
-                        INSERT INTO projects(
+                        INSERT INTO memory_projects(
                             project_id, name, metadata_json, created_utc, org_id, github_repository
                         ) VALUES (?, ?, ?, ?, ?, ?)
                         """,
@@ -183,7 +273,7 @@ class SQLiteMemory:
                 else:
                     db.execute(
                         """
-                        UPDATE projects
+                        UPDATE memory_projects
                         SET name=?, metadata_json=?, github_repository=?
                         WHERE project_id=? AND org_id=?
                         """,
@@ -195,6 +285,14 @@ class SQLiteMemory:
                             org_id,
                         ),
                     )
+                self._sync_durable_project(
+                    db,
+                    project_id=project_id,
+                    name=name,
+                    metadata=clean_metadata,
+                    org_id=org_id,
+                    now=utc_now_iso(),
+                )
                 db.commit()
             except sqlite3.IntegrityError as exc:
                 db.rollback()
@@ -206,11 +304,11 @@ class SQLiteMemory:
         with self._connect() as db:
             if org_id is None:
                 rows = db.execute(
-                    "SELECT project_id, name, metadata_json, created_utc FROM projects ORDER BY created_utc DESC"
+                    "SELECT project_id, name, metadata_json, created_utc FROM memory_projects ORDER BY created_utc DESC"
                 ).fetchall()
             else:
                 rows = db.execute(
-                    "SELECT project_id, name, metadata_json, created_utc FROM projects WHERE org_id=? ORDER BY created_utc DESC",
+                    "SELECT project_id, name, metadata_json, created_utc FROM memory_projects WHERE org_id=? ORDER BY created_utc DESC",
                     (org_id,),
                 ).fetchall()
         projects: list[dict[str, Any]] = []
@@ -239,7 +337,7 @@ class SQLiteMemory:
             row = db.execute(
                 """
                 SELECT project_id, name, metadata_json, created_utc, org_id
-                FROM projects WHERE github_repository=?
+                FROM memory_projects WHERE github_repository=?
                 """,
                 (normalized,),
             ).fetchone()
@@ -344,10 +442,10 @@ class SQLiteMemory:
             if exists is None:
                 return False
             mission_count = db.execute(
-                "SELECT COUNT(*) FROM missions WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_missions WHERE project_id=?", (project_id,)
             ).fetchone()[0]
             incident_count = db.execute(
-                "SELECT COUNT(*) FROM incidents WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_incidents WHERE project_id=?", (project_id,)
             ).fetchone()[0]
             delivery_count = db.execute(
                 "SELECT COUNT(*) FROM github_webhook_deliveries WHERE project_id=?",
@@ -355,7 +453,7 @@ class SQLiteMemory:
             ).fetchone()[0]
             if mission_count or incident_count or delivery_count:
                 return False
-            cursor = db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
+            cursor = db.execute("DELETE FROM memory_projects WHERE project_id=?", (project_id,))
             return cursor.rowcount == 1
 
     def save_mission(self, project_id: str, mission_id: str, objective: str, lifecycle_state: str, state: dict[str, Any]) -> None:
@@ -363,12 +461,12 @@ class SQLiteMemory:
 
         with self._connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', ?)",
+                "INSERT OR IGNORE INTO memory_projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', ?)",
                 (project_id, project_id, utc_now_iso()),
             )
             db.execute(
                 """
-                INSERT INTO missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc)
+                INSERT INTO memory_missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mission_id) DO UPDATE SET
                     project_id=excluded.project_id,
@@ -403,7 +501,7 @@ class SQLiteMemory:
                 SELECT incident_id, mission_id, summary, root_cause,
                        affected_resource, fix_commands_json, provider_model,
                        embedding_model, embedding_dimension, embedding_json
-                FROM incidents
+                FROM memory_incidents
                 WHERE {where}
                 ORDER BY incident_id DESC
                 LIMIT ?
@@ -453,7 +551,7 @@ class SQLiteMemory:
             )
             db.execute(
                 """
-                INSERT INTO incidents(
+                INSERT INTO memory_incidents(
                     incident_id, project_id, mission_id, summary, root_cause,
                     affected_resource, fix_commands_json, provider_model,
                     embedding_model, embedding_dimension, embedding_json, redacted
