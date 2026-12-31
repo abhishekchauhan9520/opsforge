@@ -530,18 +530,7 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
         validate_github_delivery_id,
         verify_github_webhook_signature,
     )
-    from core.sqlite_memory import SQLiteMemory
-
-    backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
-    if backend != "sqlite":
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "GitHub Actions intake currently requires the SQLite project registry, "
-                "mission queue, and delivery ledger. PostgreSQL identity is supported, but "
-                "the project-registry and queue adapters are not yet PostgreSQL-native."
-            ),
-        )
+    from core.project_registry import get_project_registry
 
     secret = os.getenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "").strip()
     if not secret:
@@ -585,7 +574,7 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    store = get_project_registry()
     project = store.find_project_by_github_repository(str(event["repository"]))
     if project is None:
         # Return 2xx to prevent GitHub retry storms; operators must register the
@@ -1342,11 +1331,9 @@ def compare_missions(
 # ---------------------------------------------------------------------------
 @app.get("/api/projects")
 def list_projects_api(principal: Principal = Depends(require("read"))) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    return {
-        "projects": SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db")).list_projects(org_id=principal.org_id)
-    }
+    return {"projects": get_project_registry().list_projects(org_id=principal.org_id)}
 
 
 @app.post("/api/projects")
@@ -1355,9 +1342,9 @@ def upsert_project_api(
     request: Request,
     principal: Principal = Depends(require("project_write")),
 ) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    store = get_project_registry()
     try:
         store.upsert_project(
             payload.project_id,
@@ -1380,9 +1367,9 @@ def delete_project_api(
     request: Request,
     principal: Principal = Depends(require("project_write")),
 ) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    store = get_project_registry()
     if not store.delete_project(project_id, org_id=principal.org_id):
         raise HTTPException(status_code=409, detail="project not found, belongs to another organization, or is referenced by missions")
     _audit(request, principal, "project_deleted", project_id=project_id)
