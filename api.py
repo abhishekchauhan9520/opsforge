@@ -134,7 +134,15 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
     return response
 
 
-def _identity_store() -> IdentityStore:
+def _identity_store() -> Any:
+    """Select identity storage from the configured persistence backend."""
+    from core.persistence import persistence_profile
+
+    profile = persistence_profile()
+    if profile.backend == "postgresql":
+        from core.identity_postgres import PostgresIdentityStore
+
+        return PostgresIdentityStore()
     return IdentityStore()
 
 
