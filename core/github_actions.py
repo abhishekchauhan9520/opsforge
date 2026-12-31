@@ -12,6 +12,7 @@ import urllib.request
 import zipfile
 from typing import Any
 
+from core.github_http import safe_github_urlopen
 from core.tools import redact_sensitive_text
 
 MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
@@ -172,7 +173,7 @@ def fetch_workflow_run_logs(
 
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with safe_github_urlopen(request, timeout=timeout) as response:
             archive = response.read(MAX_WORKFLOW_LOG_ARCHIVE_BYTES + 1)
     except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
         return None
