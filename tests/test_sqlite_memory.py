@@ -267,14 +267,29 @@ def test_legacy_memory_tables_are_namespaced_before_alembic_schema(
     try:
         Base.metadata.create_all(engine())
         with session_factory()() as session:
-            session.add(
-                Organization(
-                    id="org_acme",
-                    slug="acme",
-                    name="Acme",
-                )
+            session.add_all(
+                [
+                    Organization(
+                        id="default",
+                        slug="default",
+                        name="Default",
+                    ),
+                    Organization(
+                        id="org_acme",
+                        slug="acme",
+                        name="Acme",
+                    ),
+                ]
             )
             session.commit()
+
+        # Reopening the memory store after Alembic creates the ORM tables
+        # mirrors projects migrated from the legacy memory namespace.
+        store = SQLiteMemory(db_path)
+        with session_factory()() as session:
+            legacy_durable_project = session.get(Project, "legacy")
+            assert legacy_durable_project is not None
+            assert legacy_durable_project.org_id == "default"
 
         store.upsert_project(
             "payments",
