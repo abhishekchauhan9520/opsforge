@@ -65,14 +65,14 @@ def execute_queued_job(job: dict[str, Any], runs_dir: str = "runs") -> dict[str,
         autonomy_level=str(payload.get("autonomy_level", "L2")),
     )
 
-    api_key = os.getenv("SARVAM_API_KEY", "").strip()
-    registry = ProviderRegistry.create_default(include_sarvam=bool(api_key))
-    gateway = ProviderGatewayAdapter(
-        registry.get("sarvam") or registry.get("noop"),
-        budget_tracker=shared_budget_tracker(),
-    )
-
     try:
+        api_key = os.getenv("SARVAM_API_KEY", "").strip()
+        registry = ProviderRegistry.create_default(include_sarvam=bool(api_key))
+        gateway = ProviderGatewayAdapter(
+            registry.select_for_execution(),
+            budget_tracker=shared_budget_tracker(),
+        )
+
         for _event in iter_mission(
             state,
             gateway,

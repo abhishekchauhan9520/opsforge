@@ -39,7 +39,15 @@ def test_ollama_rejects_invalid_base_url() -> None:
     from core.providers.ollama import OllamaProvider
 
     with pytest.raises(ValueError, match="http://"):
-        OllamaProvider(base_url="localhost:11434/v1", model="qwen3:14b")
+        OllamaProvider(base_url="localhost:11434/v1", model="test-model")
+
+
+def test_ollama_requires_an_explicit_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    from core.providers.ollama import OllamaProvider
+
+    monkeypatch.delenv("OLLAMA_MODEL", raising=False)
+    with pytest.raises(ValueError, match="OLLAMA_MODEL"):
+        OllamaProvider()
 
 
 def test_ollama_model_missing_does_not_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -51,7 +59,7 @@ def test_ollama_model_missing_does_not_fallback(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("urllib.request.urlopen", missing_health)
     provider = OllamaProvider(
         base_url="http://127.0.0.1:11434/v1",
-        model="qwen3:14b",
+        model="test-model",
         embedding_model="nomic-embed-text",
     )
 
@@ -60,3 +68,37 @@ def test_ollama_model_missing_does_not_fallback(monkeypatch: pytest.MonkeyPatch)
 
     with pytest.raises(RuntimeError, match="Ollama unavailable"):
         provider.require_available()
+
+
+
+def test_execution_provider_prefers_local_ollama(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.delenv("OPSFORGE_PROVIDER", raising=False)
+    registry = ProviderRegistry()
+    local = object()
+    hosted = object()
+    registry.register("ollama", local)
+    registry.register("sarvam", hosted)
+
+    assert registry.select_for_execution() is local
+
+
+def test_explicit_execution_provider_overrides_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OLLAMA_ENABLED", "1")
+    monkeypatch.setenv("OPSFORGE_PROVIDER", "sarvam")
+    registry = ProviderRegistry()
+    local = object()
+    hosted = object()
+    registry.register("ollama", local)
+    registry.register("sarvam", hosted)
+
+    assert registry.select_for_execution() is hosted
+
+
+def test_missing_explicit_execution_provider_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPSFORGE_PROVIDER", "ollama")
+    registry = ProviderRegistry()
+    with pytest.raises(RuntimeError, match="not available"):
+        registry.select_for_execution()

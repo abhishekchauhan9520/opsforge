@@ -21,10 +21,15 @@ from core.state import OpsState
 from samples import build_state_from_preset
 
 
-def test_offline_mission_runs_through_exact_app_gateway_selection(tmp_path: Path) -> None:
+def test_offline_mission_runs_through_exact_app_gateway_selection(
+    tmp_path: Path, monkeypatch
+) -> None:
     """Regression: replicate app.py's provider selection end-to-end (offline)."""
+    monkeypatch.delenv("OPSFORGE_PROVIDER", raising=False)
+    monkeypatch.delenv("OLLAMA_ENABLED", raising=False)
+    monkeypatch.delenv("OPSFORGE_MOCK_PROVIDER", raising=False)
     registry = ProviderRegistry.create_default(include_sarvam=False)
-    gateway = ProviderGatewayAdapter(registry.get("sarvam") or registry.get("noop"))
+    gateway = ProviderGatewayAdapter(registry.select_for_execution())
 
     state = build_state_from_preset("a")
     events = list(iter_mission(state, gateway, write_jsonl=False, runs_dir=tmp_path))

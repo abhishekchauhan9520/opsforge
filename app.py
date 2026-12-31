@@ -726,7 +726,7 @@ def main() -> None:
         st.session_state.ops_status = "Running"
         _render_kpi_strip(kpi_placeholder, state, "Running")
 
-        gateway = ProviderGatewayAdapter(registry.get("sarvam") or registry.get("noop"))
+        gateway = ProviderGatewayAdapter(registry.select_for_execution())
         with tab_trace:
             with st.status(f"Executing mission `{state.mission_id}`...", expanded=True) as status_box:
                 try:
