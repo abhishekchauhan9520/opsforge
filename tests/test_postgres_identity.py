@@ -180,11 +180,11 @@ def test_postgres_identity_bootstrap_is_one_time(
 
 
 def test_identity_store_dispatches_to_postgresql_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
-    from core.identity_postgres import PostgresIdentityStore
+    import core.identity_postgres as postgres_identity
 
+    sentinel = object()
     monkeypatch.setenv("OPSFORGE_DB_BACKEND", "postgresql")
     monkeypatch.setenv("OPSFORGE_DATABASE_URL", "postgresql://localhost/opsforge")
+    monkeypatch.setattr(postgres_identity, "PostgresIdentityStore", lambda: sentinel)
 
-    store = IdentityStore()
-
-    assert isinstance(store, PostgresIdentityStore)
+    assert IdentityStore() is sentinel
