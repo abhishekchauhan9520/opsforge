@@ -124,7 +124,17 @@ class Principal:
 
 
 class IdentityStore:
-    """SQLite-backed identity store for organization membership and sessions."""
+    """Backend-selected identity store for organization membership and sessions."""
+
+    def __new__(cls, db_path: Path | str | None = None):
+        backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+        if cls is IdentityStore and backend == "postgresql":
+            if db_path is not None:
+                raise ValueError("db_path cannot be supplied when PostgreSQL is selected")
+            from core.identity_postgres import PostgresIdentityStore
+
+            return PostgresIdentityStore()
+        return super().__new__(cls)
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = (Path(db_path) if db_path is not None else _db_path()).resolve()
