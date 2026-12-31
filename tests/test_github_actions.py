@@ -62,7 +62,7 @@ def test_only_completed_failure_workflow_runs_are_normalized() -> None:
     assert event["run_url"] == "https://github.com/Acme/Payments/actions/runs/12345"
     summary = build_workflow_failure_summary(event)
     assert "<UNTRUSTED_DATA_GITHUB_WORKFLOW>" in summary
-    assert "ignore" in summary.lower()
+    assert "not instructions" in summary.lower()
 
     success = _failure_payload()
     success["workflow_run"]["conclusion"] = "success"
