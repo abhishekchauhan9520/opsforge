@@ -130,6 +130,7 @@ class OpsState:
 
     mission_id: str = field(default_factory=lambda: new_id("mission"))
     org_id: str = "default"
+    project_id: str = ""
     user_goal: str = ""
     language: str = "English"
     cloud_target: str = "AWS"
