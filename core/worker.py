@@ -137,9 +137,19 @@ def execute_queued_job(job: dict[str, Any], runs_dir: str = "runs") -> dict[str,
             org_id=org_id,
         )
     except Exception as exc:
-        queue.update(mission_id, status="failed", lifecycle_state="FAILED", error=type(exc).__name__, org_id=org_id)
+        from core.client import mask_secrets
+
+        safe_error = mask_secrets(str(exc))[:500]
+        error_note = f"{type(exc).__name__}: {safe_error}" if safe_error else type(exc).__name__
+        queue.update(
+            mission_id,
+            status="failed",
+            lifecycle_state="FAILED",
+            error=error_note,
+            org_id=org_id,
+        )
         state.lifecycle_state = "FAILED"
         state.done = True
-        state.halt_reason = type(exc).__name__
+        state.halt_reason = error_note
 
     return state.to_dict()
