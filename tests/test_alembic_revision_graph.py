@@ -66,3 +66,4 @@ def test_fresh_sqlite_database_upgrades_to_merged_head(
             ).fetchall()
         }
         assert "github_webhook_deliveries" in tables
+        assert "memory_github_webhook_deliveries" in tables
