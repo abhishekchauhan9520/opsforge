@@ -102,7 +102,11 @@ def test_workflow_log_archive_is_bounded_and_redacted(monkeypatch) -> None:
 
     import urllib.request
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    class FakeOpener:
+        def open(self, request: Any, timeout: float) -> FakeResponse:
+            return fake_urlopen(request, timeout)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: FakeOpener())
     result = fetch_workflow_run_logs(
         "Acme",
         "Payments",
@@ -151,7 +155,11 @@ def test_private_repository_loader_uses_read_only_token_header(monkeypatch) -> N
 
     import urllib.request
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    class FakeOpener:
+        def open(self, request: Any, timeout: float) -> FakeResponse:
+            return fake_urlopen(request, timeout)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: FakeOpener())
     artifacts = fetch_public_github_repo(
         "https://github.com/Acme/Payments/tree/" + "c" * 40,
         token="github_read_token",
@@ -191,8 +199,85 @@ def test_public_repository_loader_does_not_send_authorization_header(monkeypatch
 
     import urllib.request
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    class FakeOpener:
+        def open(self, request: Any, timeout: float) -> FakeResponse:
+            return fake_urlopen(request, timeout)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *_handlers: FakeOpener())
     fetch_public_github_repo("https://github.com/Acme/Payments")
 
     assert requests[0].full_url == "https://codeload.github.com/Acme/Payments/zip/HEAD"
     assert requests[0].get_header("Authorization") is None
+
+
+def test_github_redirect_strips_credentials_on_cross_origin() -> None:
+    from urllib.request import Request
+
+    from core.github_http import OriginAwareRedirectHandler
+
+    request = Request(
+        "https://api.github.com/repos/acme/payments/zipball/main",
+        headers={
+            "Authorization": "Bearer secret-token",
+            "Cookie": "session=secret",
+            "Proxy-Authorization": "Basic secret",
+            "User-Agent": "OpsForge/1.0",
+        },
+    )
+    redirected = OriginAwareRedirectHandler().redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "https://objects.githubusercontent.com/archive.zip",
+    )
+
+    assert redirected is not None
+    assert redirected.get_header("Authorization") is None
+    assert redirected.get_header("Cookie") is None
+    assert redirected.get_header("Proxy-authorization") is None
+    assert redirected.get_header("User-agent") == "OpsForge/1.0"
+
+
+def test_github_redirect_preserves_credentials_only_on_same_origin() -> None:
+    from urllib.request import Request
+
+    from core.github_http import OriginAwareRedirectHandler
+
+    request = Request(
+        "https://api.github.com/repos/acme/payments/actions/runs/42/logs",
+        headers={"Authorization": "Bearer secret-token"},
+    )
+    redirected = OriginAwareRedirectHandler().redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "https://api.github.com/repos/acme/payments/actions/runs/42/archive",
+    )
+
+    assert redirected is not None
+    assert redirected.get_header("Authorization") == "Bearer secret-token"
+
+
+def test_github_redirect_blocks_https_downgrade() -> None:
+    from urllib.request import Request
+
+    from core.github_http import OriginAwareRedirectHandler
+
+    request = Request(
+        "https://api.github.com/repos/acme/payments/logs",
+        headers={"Authorization": "Bearer secret-token"},
+    )
+    redirected = OriginAwareRedirectHandler().redirect_request(
+        request,
+        None,
+        302,
+        "Found",
+        {},
+        "http://api.github.com/archive.zip",
+    )
+
+    assert redirected is None
