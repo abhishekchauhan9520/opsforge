@@ -12,8 +12,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from core.database import engine as configured_engine
 from core.models import (
     GitHubWebhookDelivery,
-    Mission,
-    MissionJobRecord,
     Organization,
     Project,
 )
@@ -21,127 +19,6 @@ from core.models import (
 
 def _iso(value: datetime | None) -> str:
     return value.isoformat() if value is not None else ""
-
-
-def _job_dict(row: MissionJobRecord) -> dict[str, Any]:
-    return {
-        "mission_id": row.mission_id,
-        "org_id": row.org_id,
-        "status": row.status,
-        "payload": dict(row.payload or {}),
-        "lifecycle_state": row.lifecycle_state,
-        "created_utc": _iso(row.created_utc),
-        "updated_utc": _iso(row.updated_utc),
-        "error": row.error or "",
-    }
-
-
-class PostgresMissionQueue:
-    """SQLAlchemy-backed implementation of the MissionQueue interface."""
-
-    def __init__(self, engine_override: Any | None = None) -> None:
-        self._engine = engine_override or configured_engine()
-        if not inspect(self._engine).has_table("mission_jobs"):
-            raise RuntimeError("PostgreSQL mission queue schema is missing; run 'alembic upgrade head'")
-        self._sessions = sessionmaker(
-            bind=self._engine, autoflush=False, expire_on_commit=False, class_=Session
-        )
-
-    def submit(
-        self,
-        mission_id: str,
-        payload: dict[str, Any],
-        org_id: str = "default",
-    ) -> dict[str, Any]:
-        from core.mission_queue import MissionScopeConflict, utc_now_iso
-
-        now = datetime.now().astimezone()
-        try:
-            with self._sessions.begin() as session:
-                existing = session.get(MissionJobRecord, mission_id)
-                if existing is not None:
-                    if existing.org_id != org_id:
-                        raise MissionScopeConflict("mission_id is already in use")
-                    return _job_dict(existing)
-                if session.get(Organization, org_id) is None:
-                    raise ValueError("organization does not exist")
-                row = MissionJobRecord(
-                    mission_id=mission_id,
-                    org_id=org_id,
-                    status="queued",
-                    payload=dict(payload),
-                    lifecycle_state="CREATED",
-                    created_utc=now,
-                    updated_utc=now,
-                    error="",
-                )
-                session.add(row)
-                session.flush()
-                result = _job_dict(row)
-        except IntegrityError:
-            # Concurrent submitters with the same mission ID are idempotent;
-            # an insert conflict is resolved by reading the winning row.
-            with self._sessions() as session:
-                existing = session.get(MissionJobRecord, mission_id)
-                if existing is None:
-                    raise
-                if existing.org_id != org_id:
-                    raise MissionScopeConflict("mission_id is already in use")
-                result = _job_dict(existing)
-        return result
-
-    def get(self, mission_id: str, org_id: str | None = None) -> dict[str, Any] | None:
-        statement = select(MissionJobRecord).where(MissionJobRecord.mission_id == mission_id)
-        if org_id is not None:
-            statement = statement.where(MissionJobRecord.org_id == org_id)
-        with self._sessions() as session:
-            row = session.execute(statement).scalar_one_or_none()
-            return _job_dict(row) if row is not None else None
-
-    def list(self, limit: int = 100, org_id: str | None = None) -> list[dict[str, Any]]:
-        statement = select(MissionJobRecord).order_by(MissionJobRecord.created_utc.desc()).limit(
-            max(1, int(limit))
-        )
-        if org_id is not None:
-            statement = statement.where(MissionJobRecord.org_id == org_id)
-        with self._sessions() as session:
-            rows = session.execute(statement).scalars().all()
-            return [_job_dict(row) for row in rows]
-
-    def update(
-        self,
-        mission_id: str,
-        *,
-        status: str | None = None,
-        lifecycle_state: str | None = None,
-        error: str | None = None,
-        org_id: str | None = None,
-    ) -> dict[str, Any] | None:
-        with self._sessions.begin() as session:
-            statement = select(MissionJobRecord).where(MissionJobRecord.mission_id == mission_id)
-            if org_id is not None:
-                statement = statement.where(MissionJobRecord.org_id == org_id)
-            row = session.execute(statement).scalar_one_or_none()
-            if row is None:
-                return None
-            if status is not None:
-                row.status = status
-            if lifecycle_state is not None:
-                row.lifecycle_state = lifecycle_state
-            if error is not None:
-                row.error = error
-            row.updated_utc = datetime.now().astimezone()
-            session.flush()
-            result = _job_dict(row)
-        return result
-
-    def cancel(self, mission_id: str, org_id: str | None = None) -> dict[str, Any] | None:
-        return self.update(
-            mission_id,
-            status="cancelled",
-            lifecycle_state="CANCELLED",
-            org_id=org_id,
-        )
 
 
 class PostgresProjectStore:
