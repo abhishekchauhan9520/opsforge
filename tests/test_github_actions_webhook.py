@@ -1,0 +1,148 @@
+"""FastAPI contract tests for signed, tenant-mapped GitHub Actions failures."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+import api
+from core.mission_queue import MissionQueue
+from core.sqlite_memory import SQLiteMemory
+
+
+@pytest.fixture
+def webhook_client(tmp_path, monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, MissionQueue, SQLiteMemory]:
+    database_path = tmp_path / "github-webhook.db"
+    monkeypatch.setenv("OPSFORGE_DB", str(database_path))
+    monkeypatch.setenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "webhook-test-secret")
+    queue = MissionQueue(database_path)
+    store = SQLiteMemory(database_path)
+    store.upsert_project(
+        "payments",
+        "Payments",
+        {
+            "repository_scope": "payments/",
+            "github_repository": "acme/payments",
+        },
+        org_id="org_acme",
+    )
+    monkeypatch.setattr(api, "_queue", queue)
+    monkeypatch.setattr(api, "create_mission_record", lambda **_kwargs: None)
+    return TestClient(api.app), queue, store
+
+
+def _payload(repository: str = "Acme/Payments") -> dict[str, Any]:
+    return {
+        "action": "completed",
+        "repository": {"full_name": repository, "private": False},
+        "workflow_run": {
+            "id": 54321,
+            "run_number": 9,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "name": "CI",
+            "event": "push",
+            "head_branch": "main",
+            "head_sha": "b" * 40,
+            "actor": {"login": "ci-bot"},
+        },
+    }
+
+
+def _post_event(
+    client: TestClient,
+    payload: dict[str, Any],
+    *,
+    delivery: str = "12345678-1234-1234-1234-123456789012",
+    secret: str = "webhook-test-secret",
+) -> Any:
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    digest = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={
+            "Content-Type": "application/json",
+            "X-GitHub-Event": "workflow_run",
+            "X-GitHub-Delivery": delivery,
+            "X-Hub-Signature-256": f"sha256={digest}",
+        },
+    )
+
+
+def test_signed_failure_is_tenant_mapped_and_idempotent(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    payload = _payload()
+
+    first = _post_event(client, payload)
+    second = _post_event(client, payload)
+
+    assert first.status_code == 202
+    assert first.json()["accepted"] is True
+    assert first.json()["ignored"] is False
+    assert first.json()["duplicate"] is False
+
+    assert second.status_code == 202
+    assert second.json()["duplicate"] is True
+    assert second.json()["mission_id"] == first.json()["mission_id"]
+
+    jobs = queue.list(org_id="org_acme")
+    assert len(jobs) == 1
+    assert jobs[0]["payload"]["project_id"] == "payments"
+    assert jobs[0]["payload"]["github_actions"]["repository"] == "acme/payments"
+    assert jobs[0]["payload"]["github_actions"]["head_sha"] == "b" * 40
+
+
+def test_invalid_signature_cannot_enqueue_a_mission(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    response = _post_event(client, _payload(), secret="wrong-secret")
+
+    assert response.status_code == 401
+    assert queue.list(org_id="org_acme") == []
+
+
+def test_unregistered_repository_is_ignored_without_creating_a_job(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    response = _post_event(client, _payload("other-org/unknown"))
+
+    assert response.status_code == 202
+    assert response.json()["ignored"] is True
+    assert response.json()["reason"] == "repository_not_registered"
+    assert queue.list() == []
+
+
+def test_successful_workflow_event_is_ignored(webhook_client) -> None:
+    client, queue, _store = webhook_client
+    payload = _payload()
+    payload["workflow_run"]["conclusion"] = "success"
+
+    response = _post_event(client, payload)
+
+    assert response.status_code == 202
+    assert response.json()["ignored"] is True
+    assert response.json()["reason"] == "not_a_completed_workflow_failure"
+    assert queue.list() == []
+
+
+def test_webhook_fails_closed_when_secret_is_not_configured(
+    webhook_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, queue, _store = webhook_client
+    monkeypatch.delenv("OPSFORGE_GITHUB_WEBHOOK_SECRET")
+
+    body = json.dumps(_payload()).encode("utf-8")
+    response = client.post(
+        "/api/webhooks/github",
+        content=body,
+        headers={"X-GitHub-Event": "workflow_run"},
+    )
+
+    assert response.status_code == 503
+    assert queue.list() == []
