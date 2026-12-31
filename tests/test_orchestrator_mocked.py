@@ -146,6 +146,7 @@ def test_incident_supervisor_order_is_debugger_auditor_remediator() -> None:
     state = OpsState(
         mission_id="mission_ci_order",
         user_goal="Investigate failed GitHub Actions workflow",
+        github_actions={"repository": "acme/payments", "run_id": 123},
         raw_input="OOMKilled Exit Code 137",
         artifacts={"Dockerfile": "FROM node:latest\\nEXPOSE 22\\n"},
     )
