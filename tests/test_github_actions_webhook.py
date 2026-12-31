@@ -165,18 +165,75 @@ def test_successful_workflow_event_is_ignored(webhook_client) -> None:
     assert queue.list() == []
 
 
-def test_webhook_fails_closed_when_postgresql_backend_is_selected(
-    webhook_client,
+def test_signed_webhook_enqueues_postgresql_project_mission(
+    tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    client, queue, _store = webhook_client
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from core.mission_queue_postgres import PostgresMissionQueue
+    from core.models import Base, Organization
+    from core.postgres_stores import PostgresProjectStore
+    import core.project_registry as project_registry
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'postgres-webhook-contract.db'}",
+        connect_args={"check_same_thread": False},
+    )
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Organization(id="org_acme", slug="acme", name="Acme"))
+        session.commit()
+
+    projects = PostgresProjectStore(engine_override=engine)
+    projects.upsert_project(
+        "payments",
+        "Payments",
+        {"repository_scope": "services/payments/", "github_repository": "acme/payments"},
+        org_id="org_acme",
+    )
+    queue = PostgresMissionQueue(engine_override=engine)
+
     monkeypatch.setenv("OPSFORGE_DB_BACKEND", "postgresql")
+    monkeypatch.setenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "webhook-test-secret")
+    monkeypatch.setattr(project_registry, "get_project_registry", lambda: projects)
+    monkeypatch.setattr(api, "_queue", queue)
+    monkeypatch.setattr(api, "create_mission_record", lambda **_kwargs: None)
 
-    response = _post_event(client, _payload())
+    response = _post_event(
+        TestClient(api.app),
+        _payload(),
+        delivery="98765432-1234-1234-1234-123456789012",
+    )
 
-    assert response.status_code == 503
-    assert "project-registry and queue adapters" in response.json()["detail"]
-    assert queue.list() == []
+    assert response.status_code == 202
+    assert response.json()["accepted"] is True
+    assert response.json()["duplicate"] is False
+    mission_id = response.json()["mission_id"]
+
+    queued = queue.get(mission_id, org_id="org_acme")
+    assert queued is not None
+    assert queued["payload"]["project_id"] == "payments"
+    assert queued["payload"]["github_actions"]["repository"] == "acme/payments"
+
+    with Session(engine) as session:
+        from core.models import Mission
+
+        mission = session.get(Mission, mission_id)
+        assert mission is not None
+        assert mission.org_id == "org_acme"
+        assert mission.project_id == "payments"
+        assert mission.status == "queued"
+
+    duplicate = _post_event(
+        TestClient(api.app),
+        _payload(),
+        delivery="98765432-1234-1234-1234-123456789012",
+    )
+    assert duplicate.status_code == 202
+    assert duplicate.json()["duplicate"] is True
+    engine.dispose()
 
 
 def test_webhook_fails_closed_when_secret_is_not_configured(
