@@ -89,9 +89,10 @@ class ApprovalDecision(BaseModel):
 
 
 class ProjectRequest(BaseModel):
-    project_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    project_id: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=200)
     repository_scope: str = "."
+    github_repository: str = Field(default="", max_length=200)
 
 
 class BudgetPolicyRequest(BaseModel):
@@ -508,6 +509,145 @@ def get_mission(
     if snapshot is not None:
         return snapshot
     raise HTTPException(status_code=404, detail="mission not found")
+
+
+@app.post("/api/webhooks/github", status_code=202)
+async def github_actions_webhook(request: Request) -> dict[str, Any]:
+    """Accept signed GitHub Actions workflow failures and enqueue tenant-scoped triage."""
+    from core.github_actions import (
+        MAX_WEBHOOK_BODY_BYTES,
+        build_workflow_failure_summary,
+        parse_workflow_run_failure,
+        validate_github_delivery_id,
+        verify_github_webhook_signature,
+    )
+    from core.sqlite_memory import SQLiteMemory
+
+    secret = os.getenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub webhook integration is not configured",
+        )
+
+    body = await request.body()
+    if len(body) > MAX_WEBHOOK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
+
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    if not verify_github_webhook_signature(body, signature, secret):
+        raise HTTPException(status_code=401, detail="invalid GitHub webhook signature")
+
+    event_name = request.headers.get("X-GitHub-Event", "")
+    if event_name != "workflow_run":
+        return {"accepted": True, "ignored": True, "reason": "unsupported_event"}
+
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="invalid GitHub webhook JSON") from None
+
+    event = parse_workflow_run_failure(parsed)
+    if event is None:
+        return {"accepted": True, "ignored": True, "reason": "not_a_completed_workflow_failure"}
+
+    try:
+        delivery_id = validate_github_delivery_id(
+            request.headers.get("X-GitHub-Delivery", "")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    project = store.find_project_by_github_repository(str(event["repository"]))
+    if project is None:
+        # Return 2xx to prevent GitHub retry storms; operators must register the
+        # repository on exactly one tenant project before event intake is active.
+        return {
+            "accepted": True,
+            "ignored": True,
+            "reason": "repository_not_registered",
+            "repository": event["repository"],
+        }
+
+    mission_digest = __import__("hashlib").sha256(delivery_id.encode("utf-8")).hexdigest()[:24]
+    mission_id = f"mission_github_{mission_digest}"
+    user_goal = (
+        f"Investigate failed GitHub Actions workflow {event['workflow_name']!r} "
+        f"for {event['repository']} at commit {event['head_sha']}."
+    )
+    try:
+        max_inr = max(0.0, float(os.getenv("OPSFORGE_CI_MAX_INR", "5.0")))
+    except ValueError:
+        max_inr = 5.0
+
+    mission_payload = {
+        "mission_id": mission_id,
+        "project_id": str(project["project_id"]),
+        "user_goal": user_goal,
+        "language": "English",
+        "cloud_target": "AWS",
+        "raw_input": build_workflow_failure_summary(event),
+        "max_inr": max_inr,
+        "autonomy_level": "L2",
+        "github_actions": event,
+    }
+
+    try:
+        job = _queue.submit(
+            mission_id,
+            mission_payload,
+            org_id=str(project["org_id"]),
+        )
+        created_delivery, delivery = store.register_github_delivery(
+            delivery_id=delivery_id,
+            repository=str(event["repository"]),
+            org_id=str(project["org_id"]),
+            project_id=str(project["project_id"]),
+            mission_id=mission_id,
+        )
+    except (MissionScopeConflict, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    create_mission_record(
+        mission_id=mission_id,
+        org_id=str(project["org_id"]),
+        user_goal=user_goal,
+        lifecycle_state="CREATED",
+        status="queued",
+        language="English",
+        cloud_target="AWS",
+        max_inr=max_inr,
+        autonomy_level="L2",
+    )
+
+    try:
+        from core.audit import shared_audit_log
+
+        shared_audit_log().append(
+            "github_workflow_failure_received",
+            actor="github_webhook",
+            org_id=str(project["org_id"]),
+            project_id=str(project["project_id"]),
+            mission_id=mission_id,
+            delivery_id=delivery_id,
+            repository=str(event["repository"]),
+            workflow_run_id=int(event["run_id"]),
+            conclusion=str(event["conclusion"]),
+        )
+    except Exception:
+        # The delivery ledger and mission queue remain the execution source of truth.
+        pass
+
+    return {
+        "accepted": True,
+        "ignored": False,
+        "duplicate": not created_delivery,
+        "mission_id": mission_id,
+        "status": str(job.get("status", delivery.get("status", "queued"))),
+        "repository": event["repository"],
+        "project_id": str(project["project_id"]),
+    }
 
 
 @app.get("/api/budget/policies")
@@ -1190,7 +1330,10 @@ def upsert_project_api(
         store.upsert_project(
             payload.project_id,
             payload.name,
-            {"repository_scope": payload.repository_scope},
+            {
+                "repository_scope": payload.repository_scope,
+                "github_repository": payload.github_repository,
+            },
             org_id=principal.org_id,
         )
     except ValueError as exc:
