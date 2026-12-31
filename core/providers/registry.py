@@ -105,6 +105,7 @@ class ProviderRegistry:
 
         registry = cls()
         registry.register("noop", NoopProvider())
+        requested_provider = os.getenv("OPSFORGE_PROVIDER", "").strip().lower()
 
         if (
             os.getenv("OLLAMA_ENABLED", "").strip() == "1"
