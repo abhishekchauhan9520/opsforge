@@ -1,6 +1,7 @@
 """SQLite project memory, isolation, backup, and migration tests."""
 
 import json
+import sqlite3
 
 from core.sqlite_memory import SQLiteMemory
 
@@ -175,3 +176,131 @@ def test_github_delivery_ledger_is_idempotent_and_rejects_key_reuse(tmp_path) ->
         assert "reused with different event data" in str(exc)
     else:
         raise AssertionError("same delivery id must not be reused for another workflow payload")
+
+
+def test_legacy_memory_tables_are_namespaced_before_alembic_schema(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    db_path = tmp_path / "opsforge.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript(
+            """
+            CREATE TABLE projects (
+                project_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                created_utc TEXT NOT NULL
+            );
+            CREATE TABLE missions (
+                mission_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                objective TEXT NOT NULL,
+                lifecycle_state TEXT NOT NULL,
+                state_json TEXT NOT NULL,
+                created_utc TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            );
+            CREATE TABLE incidents (
+                incident_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                mission_id TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                root_cause TEXT NOT NULL,
+                affected_resource TEXT NOT NULL,
+                fix_commands_json TEXT NOT NULL,
+                provider_model TEXT NOT NULL DEFAULT '',
+                embedding_model TEXT NOT NULL DEFAULT '',
+                embedding_dimension INTEGER NOT NULL DEFAULT 0,
+                embedding_json TEXT NOT NULL DEFAULT '[]',
+                redacted INTEGER NOT NULL DEFAULT 1,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id),
+                FOREIGN KEY(mission_id) REFERENCES missions(mission_id)
+            );
+            CREATE INDEX idx_incidents_project ON incidents(project_id);
+            INSERT INTO projects(project_id, name, metadata_json, created_utc)
+            VALUES ('legacy', 'Legacy project', '{"repository_scope":"."}', '2025-01-01T00:00:00+00:00');
+            INSERT INTO missions(
+                mission_id, project_id, objective, lifecycle_state, state_json, created_utc
+            ) VALUES (
+                'legacy_mission', 'legacy', 'old mission', 'COMPLETED', '{}',
+                '2025-01-01T00:00:00+00:00'
+            );
+            INSERT INTO incidents(
+                incident_id, project_id, mission_id, summary, root_cause,
+                affected_resource, fix_commands_json
+            ) VALUES (
+                'legacy_incident', 'legacy', 'legacy_mission', 'OOM incident',
+                'OOMKilled', 'deployment/payments', '[]'
+            );
+            """
+        )
+
+    # The local-memory initializer migrates old table names without losing data.
+    store = SQLiteMemory(db_path)
+    assert store.list_projects()[0]["project_id"] == "legacy"
+    assert store.recall_incidents("legacy", "OOM", limit=5)[0]["root_cause"] == "OOMKilled"
+    assert store.integrity_check()["valid"] is True
+
+    with sqlite3.connect(db_path) as db:
+        table_names = {
+            row[0]
+            for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert {"memory_projects", "memory_missions", "memory_incidents"} <= table_names
+        assert "projects" not in table_names
+        assert "missions" not in table_names
+        assert "incidents" not in table_names
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+
+    # Alembic's ORM tables can now be installed without colliding with the
+    # existing local-memory tables. Project identity is mirrored for FK use.
+    from core.database import Base, dispose, engine, session_factory
+    from core.models import Mission, Organization, Project
+
+    dispose()
+    monkeypatch.setenv("OPSFORGE_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("OPSFORGE_DB", str(db_path))
+    try:
+        Base.metadata.create_all(engine())
+        with session_factory()() as session:
+            session.add(
+                Organization(
+                    id="org_acme",
+                    slug="acme",
+                    name="Acme",
+                )
+            )
+            session.commit()
+
+        store.upsert_project(
+            "payments",
+            "Payments",
+            {"repository_scope": "payments/", "github_repository": "acme/payments"},
+            org_id="org_acme",
+        )
+
+        from core.mission_events import create_mission_record
+
+        record = create_mission_record(
+            mission_id="mission_github_durable",
+            org_id="org_acme",
+            project_id="payments",
+            user_goal="Investigate failed CI",
+        )
+        assert record is not None
+        with session_factory()() as session:
+            durable_project = session.get(Project, "payments")
+            durable_mission = session.get(Mission, "mission_github_durable")
+            assert durable_project is not None
+            assert durable_project.org_id == "org_acme"
+            assert durable_mission is not None
+            assert durable_mission.project_id == "payments"
+
+        assert store.find_project_by_github_repository("acme/payments") is not None
+        assert store.integrity_check()["valid"] is True
+    finally:
+        dispose()
