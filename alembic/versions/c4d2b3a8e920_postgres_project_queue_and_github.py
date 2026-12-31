@@ -25,35 +25,40 @@ def upgrade() -> None:
         unique=True,
     )
 
-    op.create_table(
-        "github_webhook_deliveries",
-        sa.Column("delivery_id", sa.String(length=128), nullable=False),
-        sa.Column("repository", sa.String(length=255), nullable=False),
-        sa.Column("org_id", sa.String(length=64), nullable=False),
-        sa.Column("project_id", sa.String(length=64), nullable=False),
-        sa.Column("mission_id", sa.String(length=128), nullable=False),
-        sa.Column("event_fingerprint", sa.String(length=64), nullable=False, server_default=""),
-        sa.Column("status", sa.String(length=32), nullable=False, server_default="queued"),
-        sa.Column("created_utc", sa.DateTime(timezone=True), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["org_id"], ["organizations.id"], ondelete="CASCADE",
-            name="fk_github_deliveries_organization",
-        ),
-        sa.ForeignKeyConstraint(
-            ["project_id"], ["projects.id"], ondelete="CASCADE",
-            name="fk_github_deliveries_project",
-        ),
-        sa.PrimaryKeyConstraint("delivery_id"),
-    )
-    op.create_index(
-        "ix_github_deliveries_org_project",
-        "github_webhook_deliveries",
-        ["org_id", "project_id", "created_utc"],
-    )
+    # SQLite's local-memory preflight creates this table before Alembic.
+    # PostgreSQL has no SQLiteMemory preflight and needs the ORM delivery table.
+    if op.get_bind().dialect.name == "postgresql":
+        op.create_table(
+            "github_webhook_deliveries",
+            sa.Column("delivery_id", sa.String(length=128), nullable=False),
+            sa.Column("repository", sa.String(length=255), nullable=False),
+            sa.Column("org_id", sa.String(length=64), nullable=False),
+            sa.Column("project_id", sa.String(length=64), nullable=False),
+            sa.Column("mission_id", sa.String(length=128), nullable=False),
+            sa.Column("event_fingerprint", sa.String(length=64), nullable=False, server_default=""),
+            sa.Column("status", sa.String(length=32), nullable=False, server_default="queued"),
+            sa.Column("created_utc", sa.DateTime(timezone=True), nullable=False),
+            sa.ForeignKeyConstraint(
+                ["org_id"], ["organizations.id"], ondelete="CASCADE",
+                name="fk_github_deliveries_organization",
+            ),
+            sa.ForeignKeyConstraint(
+                ["project_id"], ["projects.id"], ondelete="CASCADE",
+                name="fk_github_deliveries_project",
+            ),
+            sa.PrimaryKeyConstraint("delivery_id"),
+        )
+        op.create_index(
+            "ix_github_deliveries_org_project",
+            "github_webhook_deliveries",
+            ["org_id", "project_id", "created_utc"],
+        )
+
 
 
 def downgrade() -> None:
-    op.drop_index("ix_github_deliveries_org_project", table_name="github_webhook_deliveries")
-    op.drop_table("github_webhook_deliveries")
+    if op.get_bind().dialect.name == "postgresql":
+        op.drop_index("ix_github_deliveries_org_project", table_name="github_webhook_deliveries")
+        op.drop_table("github_webhook_deliveries")
     op.drop_index("uq_projects_github_repository", table_name="projects")
     op.drop_column("projects", "github_repository")
