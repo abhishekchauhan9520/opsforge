@@ -207,6 +207,9 @@ class SQLiteMemory:
         required = {"id", "org_id", "name", "repository_scope", "created_at", "updated_at"}
         if not required.issubset(columns) or len(project_id) > 64:
             return
+        organization_columns = SQLiteMemory._table_columns(db, "organizations")
+        if "id" not in organization_columns:
+            return
         organization = db.execute(
             "SELECT 1 FROM organizations WHERE id=?",
             (org_id,),
@@ -493,23 +496,21 @@ class SQLiteMemory:
 
             durable_project_columns = self._table_columns(db, "projects")
             durable_mission_columns = self._table_columns(db, "missions")
-            if (
-                {"id", "org_id"} <= durable_project_columns
-                and "project_id" in durable_mission_columns
-            ):
-                if org_id is None:
-                    durable_count = db.execute(
-                        "SELECT COUNT(*) FROM missions WHERE project_id=?",
-                        (project_id,),
-                    ).fetchone()[0]
-                else:
-                    durable_count = db.execute(
-                        "SELECT COUNT(*) FROM missions WHERE project_id=? AND org_id=?",
-                        (project_id, org_id),
-                    ).fetchone()[0]
-                if durable_count:
-                    db.rollback()
-                    return False
+            if {"id", "org_id"} <= durable_project_columns:
+                if "project_id" in durable_mission_columns:
+                    if org_id is None:
+                        durable_count = db.execute(
+                            "SELECT COUNT(*) FROM missions WHERE project_id=?",
+                            (project_id,),
+                        ).fetchone()[0]
+                    else:
+                        durable_count = db.execute(
+                            "SELECT COUNT(*) FROM missions WHERE project_id=? AND org_id=?",
+                            (project_id, org_id),
+                        ).fetchone()[0]
+                    if durable_count:
+                        db.rollback()
+                        return False
                 if org_id is None:
                     db.execute("DELETE FROM projects WHERE id=?", (project_id,))
                 else:
