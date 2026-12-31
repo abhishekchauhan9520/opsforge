@@ -91,7 +91,7 @@ def test_password_never_stored_in_plaintext(tmp_path) -> None:
     import sqlite3
 
     with sqlite3.connect(tmp_path / "identity.db") as db:
-        stored = db.execute("SELECT password_hash FROM users").fetchone()[0]
+        stored = db.execute("SELECT password_hash FROM auth_users").fetchone()[0]
     assert stored.startswith("scrypt$")
     assert PASSWORD not in stored
 
