@@ -21,6 +21,14 @@ class EffectiveBudgetPolicy:
     policy_count: int
 
 
+def budget_policy_table_exists() -> bool:
+    """Return whether the durable database has applied the budget-policy schema."""
+    from core.database import engine
+    from core.models import BudgetPolicy
+
+    return inspect(engine()).has_table(BudgetPolicy.__tablename__)
+
+
 def get_active_budget_policy(org_id: str) -> EffectiveBudgetPolicy | None:
     """Return effective active policy limits for an organization.
 
@@ -37,8 +45,7 @@ def get_active_budget_policy(org_id: str) -> EffectiveBudgetPolicy | None:
     from core.database import engine, session_factory
     from core.models import BudgetPolicy
 
-    bind = engine()
-    if not inspect(bind).has_table(BudgetPolicy.__tablename__):
+    if not budget_policy_table_exists():
         return None
 
     with session_factory()() as session:
