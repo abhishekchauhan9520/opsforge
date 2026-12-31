@@ -57,7 +57,7 @@ def test_project_crud_and_reference_guard(tmp_path) -> None:
     assert store.delete_project("payments") is False
 
     with store._connect() as db:
-        db.execute("DELETE FROM missions WHERE project_id=?", ("payments",))
+        db.execute("DELETE FROM memory_missions WHERE project_id=?", ("payments",))
     assert store.delete_project("payments") is True
     assert store.list_projects() == []
 
