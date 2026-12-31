@@ -537,9 +537,9 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
         raise HTTPException(
             status_code=503,
             detail=(
-                "GitHub Actions intake currently requires the unified SQLite identity, "
-                "project registry, queue, and durable mission database. PostgreSQL support "
-                "requires the PostgreSQL identity/project bridge."
+                "GitHub Actions intake currently requires the SQLite project registry, "
+                "mission queue, and delivery ledger. PostgreSQL identity is supported, but "
+                "the project-registry and queue adapters are not yet PostgreSQL-native."
             ),
         )
 
