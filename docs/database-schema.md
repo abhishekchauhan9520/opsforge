@@ -16,6 +16,28 @@ The API identity store owns:
 These tables contain login identities, password hashes, memberships, and hashed
 session tokens. They are managed by `core.identity.IdentityStore`, not by Alembic.
 
+## Local-memory tables
+
+The local incident-memory store owns the namespaced tables:
+
+- `memory_projects`
+- `memory_missions`
+- `memory_incidents`
+- `github_webhook_deliveries`
+
+Older SQLite databases used unprefixed `projects`, `missions`, and
+`incidents` for this local-memory store. `SQLiteMemory` detects those legacy
+column layouts and renames the tables in place before creating its namespaced
+tables. SQLite updates the existing foreign-key references during the rename,
+preserving stored local projects, missions, incidents, and indexes. If both the
+legacy and namespaced memory tables exist, startup stops with an actionable
+error instead of choosing one or deleting data.
+
+When the durable ORM project table is present, the project registry mirrors a
+matching row into `projects` using the same project ID and organization ID.
+This is required for durable mission foreign keys; the local project metadata
+and GitHub repository binding remain in `memory_projects`.
+
 ## Durable-data tables
 
 SQLAlchemy/Alembic own the unprefixed platform tables, including:
