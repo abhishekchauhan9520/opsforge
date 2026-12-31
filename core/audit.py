@@ -84,13 +84,19 @@ class AuditLog:
             return 1
         return sequence + 1
 
-    def verify(self) -> dict[str, Any]:
-        """Verify sequence, previous-record hashes, and record hashes."""
+    def verify(self, org_id: str | None = None) -> dict[str, Any]:
+        """Verify the installation-wide file chain and report a tenant-scoped count.
+
+        The local JSONL store is one installation-wide hash chain, so integrity
+        verification always walks the entire file even when records are viewed
+        by one organization.
+        """
         if not self.path.exists():
             return {"valid": True, "records": 0, "first_bad_line": None, "reason": None}
 
         previous_hash = "0" * 64
         records = 0
+        visible_records = 0
         try:
             with self.path.open("rb") as handle:
                 for line_number, raw_line in enumerate(handle, start=1):
@@ -137,25 +143,58 @@ class AuditLog:
                         }
                     previous_hash = stored_hash
                     records += 1
+                    details = record.get("details", {})
+                    record_org = details.get("org_id") if isinstance(details, dict) else None
+                    if (
+                        org_id is None
+                        or record_org == org_id
+                        or (org_id == "default" and record_org is None)
+                    ):
+                        visible_records += 1
         except OSError as exc:
             return {"valid": False, "records": records, "first_bad_line": None, "reason": str(exc)}
 
-        return {"valid": True, "records": records, "first_bad_line": None, "reason": None}
+        return {
+            "valid": True,
+            "records": visible_records if org_id is not None else records,
+            "first_bad_line": None,
+            "reason": None,
+        }
 
-    def records(self, limit: int = 100) -> list[dict[str, Any]]:
+    def records(
+        self,
+        limit: int = 100,
+        *,
+        org_id: str | None = None,
+    ) -> list[dict[str, Any]]:
         if not self.path.exists():
             return []
-        records: list[dict[str, Any]] = []
+        from collections import deque
+
+        matching_records: deque[dict[str, Any]] = deque(maxlen=max(1, int(limit)))
         try:
             with self.path.open("rb") as handle:
-                lines = [line for line in handle if line.strip()][-max(1, limit):]
-            for line in lines:
-                record = json.loads(line.decode("utf-8"))
-                records.append(record)
+                for line in handle:
+                    if not line.strip():
+                        continue
+                    record = json.loads(line.decode("utf-8"))
+                    details = record.get("details", {})
+                    record_org = details.get("org_id") if isinstance(details, dict) else None
+                    if org_id is not None and not (
+                        record_org == org_id or (org_id == "default" and record_org is None)
+                    ):
+                        continue
+                    matching_records.append(record)
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return []
-        return list(reversed(records))
+        return list(reversed(matching_records))
 
 
-def shared_audit_log() -> AuditLog:
+def shared_audit_log() -> Any:
+    from core.persistence import persistence_profile
+
+    if persistence_profile().backend == "postgresql":
+        from core.postgres_audit import PostgresAuditLog
+
+        return PostgresAuditLog()
     return AuditLog()
