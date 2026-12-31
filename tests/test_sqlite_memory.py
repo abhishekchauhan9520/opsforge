@@ -162,6 +162,11 @@ def test_github_delivery_ledger_is_idempotent_and_rejects_key_reuse(tmp_path) ->
         store.register_github_delivery(
             **(fields | {"repository": "acme/other-repo"})
         )
+    except ValueError as exc:
+        assert "reused with different event data" in str(exc)
+    else:
+        raise AssertionError("delivery identifiers must not be reusable for another repository")
+
     try:
         store.register_github_delivery(
             **(fields | {"event_fingerprint": "b" * 64})
@@ -170,7 +175,3 @@ def test_github_delivery_ledger_is_idempotent_and_rejects_key_reuse(tmp_path) ->
         assert "reused with different event data" in str(exc)
     else:
         raise AssertionError("same delivery id must not be reused for another workflow payload")
-    except ValueError as exc:
-        assert "reused with different event data" in str(exc)
-    else:
-        raise AssertionError("delivery identifiers must not be reusable for different events")
