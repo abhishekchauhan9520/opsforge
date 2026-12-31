@@ -192,12 +192,19 @@ def fetch_workflow_run_logs(
             for item in members[:100]:
                 if not item.filename.lower().endswith((".txt", ".log")):
                     continue
-                if item.file_size <= 0 or item.file_size > MAX_WORKFLOW_LOG_FILE_BYTES:
+                if item.file_size <= 0:
                     continue
-                total_bytes += int(item.file_size)
-                if total_bytes > MAX_WORKFLOW_LOG_TOTAL_BYTES:
+                remaining_bytes = MAX_WORKFLOW_LOG_TOTAL_BYTES - total_bytes
+                allowed_bytes = min(MAX_WORKFLOW_LOG_FILE_BYTES, remaining_bytes)
+                if allowed_bytes <= 0:
                     break
-                raw = zipped.read(item)
+                with zipped.open(item) as member:
+                    raw = member.read(allowed_bytes + 1)
+                if len(raw) > allowed_bytes:
+                    if allowed_bytes < MAX_WORKFLOW_LOG_FILE_BYTES:
+                        break
+                    continue
+                total_bytes += len(raw)
                 if b"\x00" in raw:
                     continue
                 decoded = raw.decode("utf-8", errors="replace")
