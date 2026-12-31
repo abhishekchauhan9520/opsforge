@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { FormEvent, useEffect, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import {
-  BudgetPolicy,
-  BudgetPolicyInput,
-  BudgetPolicyList,
+  type BudgetPolicy,
+  type BudgetPolicyInput,
+  type BudgetPolicyList,
   createBudgetPolicy,
   deactivateBudgetPolicy,
   getBudgetPolicies,
