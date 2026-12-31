@@ -23,3 +23,19 @@ jobs:
         run: python verify_environment.py
       - name: Offline tests
         run: python -m pytest -q -m "not live"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Frontend lint
+        working-directory: web
+        run: npm run lint
+      - name: Frontend production build
+        working-directory: web
+        env:
+          NEXT_PUBLIC_OPSFORGE_API: ""
+        run: npm run build
