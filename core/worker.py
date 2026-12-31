@@ -58,6 +58,11 @@ def execute_queued_job(job: dict[str, Any], runs_dir: str = "runs") -> dict[str,
         mission_id=mission_id,
         org_id=org_id,
         project_id=str(payload.get("project_id", "")),
+        github_actions=(
+            dict(payload.get("github_actions", {}))
+            if isinstance(payload.get("github_actions"), dict)
+            else {}
+        ),
         user_goal=str(payload.get("user_goal", "")).strip(),
         language=str(payload.get("language", "English")),
         cloud_target=str(payload.get("cloud_target", "AWS")),
