@@ -316,11 +316,21 @@ export async function getProjects(): Promise<{projects: Array<{project_id:string
   return response.json();
 }
 
-export async function saveProject(projectId: string, name: string, repositoryScope: string) {
+export async function saveProject(
+  projectId: string,
+  name: string,
+  repositoryScope: string,
+  githubRepository = "",
+) {
   const response = await apiFetch("/api/projects", {
     method: "POST",
     headers: mutationHeaders(),
-    body: JSON.stringify({ project_id: projectId, name, repository_scope: repositoryScope }),
+    body: JSON.stringify({
+      project_id: projectId,
+      name,
+      repository_scope: repositoryScope,
+      github_repository: githubRepository,
+    }),
   });
   if (!response.ok) throw await apiError(response, "Project save failed");
   return response.json();
