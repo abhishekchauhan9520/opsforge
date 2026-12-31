@@ -100,12 +100,21 @@ class ProviderGatewayAdapter:
         )
         kwargs: dict[str, Any] = {}
         if state is not None:
-            kwargs = {
-                "org_id": str(state.org_id),
-                "mission_id": str(state.mission_id),
-                "mission_cap_inr": float(state.max_inr),
-                "mission_spent_inr": state.total_inr(),
-            }
+            from core.budget_policy import get_active_budget_policy
+
+            policy = get_active_budget_policy(str(state.org_id))
+            mission_cap = max(0.0, float(state.max_inr))
+            if policy is not None:
+                mission_cap = min(mission_cap, policy.per_mission_cap_inr)
+                kwargs["org_daily_cap_inr"] = policy.daily_cap_inr
+            kwargs.update(
+                {
+                    "org_id": str(state.org_id),
+                    "mission_id": str(state.mission_id),
+                    "mission_cap_inr": mission_cap,
+                    "mission_spent_inr": state.total_inr(),
+                }
+            )
         return self._budget.reserve(estimated_cost, **kwargs)
 
     def _invoke_reserved(
