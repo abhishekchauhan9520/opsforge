@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -63,6 +64,54 @@ def test_reservations_are_atomic_across_tracker_instances(tmp_path: Path) -> Non
 
     with pytest.raises(DailyBudgetExceededError):
         second.reserve(0.61)
+
+
+
+
+def _reserve_in_process(
+    state_file: str,
+    barrier: Any,
+    result_queue: Any,
+) -> None:
+    """Child-process helper for the SQLite cross-process contention test."""
+    try:
+        tracker = DailyBudgetTracker(cap_inr=1.0, state_file=state_file)
+        barrier.wait(timeout=15)
+        try:
+            result_queue.put(("accepted", tracker.reserve(0.75)))
+        except DailyBudgetExceededError:
+            result_queue.put(("denied", ""))
+    except BaseException as exc:  # pragma: no cover - surfaced in parent process
+        result_queue.put(("error", f"{type(exc).__name__}: {exc}"))
+
+
+def test_reservations_are_atomic_across_processes(tmp_path: Path) -> None:
+    state_file = tmp_path / "process-budget.json"
+    # Initialize schema in the parent so child processes contend on the same
+    # already-created SQLite ledger rather than racing initial table creation.
+    DailyBudgetTracker(cap_inr=1.0, state_file=state_file)
+
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    result_queue = context.Queue()
+    processes = [
+        context.Process(
+            target=_reserve_in_process,
+            args=(str(state_file), barrier, result_queue),
+        )
+        for _ in range(2)
+    ]
+    for process in processes:
+        process.start()
+
+    results = [result_queue.get(timeout=30) for _ in processes]
+    for process in processes:
+        process.join(timeout=30)
+        assert process.exitcode == 0
+
+    assert sorted(result[0] for result in results) == ["accepted", "denied"]
+    tracker = DailyBudgetTracker(cap_inr=1.0, state_file=state_file)
+    assert tracker.reserved_today() == pytest.approx(0.75)
 
 
 def test_legacy_json_spend_is_imported_once(tmp_path: Path) -> None:
