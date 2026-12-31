@@ -96,7 +96,7 @@ class SQLiteMemory:
                     embedding_dimension INTEGER NOT NULL DEFAULT 0,
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     redacted INTEGER NOT NULL DEFAULT 1,
-                    FOREIGN KEY(project_id) REFERENCES projects(project_id),
+                    FOREIGN KEY(project_id) REFERENCES memory_projects(project_id),
                     FOREIGN KEY(mission_id) REFERENCES memory_missions(mission_id)
                 )
                 """
@@ -113,7 +113,6 @@ class SQLiteMemory:
                 "CREATE INDEX IF NOT EXISTS idx_memory_projects_org "
                 "ON memory_projects(org_id, created_utc)"
             )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_memory_projects_org ON memory_projects(org_id, created_utc)")
             db.execute(
                 """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_projects_github_repository
@@ -429,31 +428,71 @@ class SQLiteMemory:
             return True, dict(row) if row is not None else {}
 
     def delete_project(self, project_id: str, *, org_id: str | None = None) -> bool:
-        """Delete a project only if no mission or incident rows reference it."""
+        """Delete unreferenced memory and durable project rows without crossing tenants."""
         with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if org_id is None:
                 exists = db.execute(
-                    "SELECT 1 FROM projects WHERE project_id=?", (project_id,)
+                    "SELECT 1 FROM memory_projects WHERE project_id=?",
+                    (project_id,),
                 ).fetchone()
             else:
                 exists = db.execute(
-                    "SELECT 1 FROM projects WHERE project_id=? AND org_id=?", (project_id, org_id)
+                    "SELECT 1 FROM memory_projects WHERE project_id=? AND org_id=?",
+                    (project_id, org_id),
                 ).fetchone()
             if exists is None:
+                db.rollback()
                 return False
+
             mission_count = db.execute(
-                "SELECT COUNT(*) FROM memory_missions WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_missions WHERE project_id=?",
+                (project_id,),
             ).fetchone()[0]
             incident_count = db.execute(
-                "SELECT COUNT(*) FROM memory_incidents WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_incidents WHERE project_id=?",
+                (project_id,),
             ).fetchone()[0]
             delivery_count = db.execute(
                 "SELECT COUNT(*) FROM github_webhook_deliveries WHERE project_id=?",
                 (project_id,),
             ).fetchone()[0]
             if mission_count or incident_count or delivery_count:
+                db.rollback()
                 return False
-            cursor = db.execute("DELETE FROM memory_projects WHERE project_id=?", (project_id,))
+
+            durable_project_columns = self._table_columns(db, "projects")
+            durable_mission_columns = self._table_columns(db, "missions")
+            if (
+                {"id", "org_id"} <= durable_project_columns
+                and "project_id" in durable_mission_columns
+            ):
+                if org_id is None:
+                    durable_count = db.execute(
+                        "SELECT COUNT(*) FROM missions WHERE project_id=?",
+                        (project_id,),
+                    ).fetchone()[0]
+                else:
+                    durable_count = db.execute(
+                        "SELECT COUNT(*) FROM missions WHERE project_id=? AND org_id=?",
+                        (project_id, org_id),
+                    ).fetchone()[0]
+                if durable_count:
+                    db.rollback()
+                    return False
+                if org_id is None:
+                    db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+                else:
+                    db.execute(
+                        "DELETE FROM projects WHERE id=? AND org_id=?",
+                        (project_id, org_id),
+                    )
+
+            cursor = db.execute(
+                "DELETE FROM memory_projects WHERE project_id=?",
+                (project_id,),
+            )
+            db.commit()
             return cursor.rowcount == 1
 
     def save_mission(self, project_id: str, mission_id: str, objective: str, lifecycle_state: str, state: dict[str, Any]) -> None:
@@ -542,11 +581,11 @@ class SQLiteMemory:
         clean_summary = summary or f"{affected_resource}: {root_cause}"
         with self._connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', datetime('now'))",
+                "INSERT OR IGNORE INTO memory_projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', datetime('now'))",
                 (project_id, project_id),
             )
             db.execute(
-                "INSERT OR IGNORE INTO missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc) VALUES (?, ?, '', 'UNKNOWN', '{}', datetime('now'))",
+                "INSERT OR IGNORE INTO memory_missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc) VALUES (?, ?, '', 'UNKNOWN', '{}', datetime('now'))",
                 (mission_id, project_id),
             )
             db.execute(
