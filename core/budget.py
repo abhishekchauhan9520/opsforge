@@ -305,6 +305,36 @@ class DailyBudgetTracker:
             reserved = self._reserved_in_transaction(db, day)
             return round(max(0.0, self.cap_inr - spent - reserved), 6)
 
+    def organization_spent_today(self, org_id: str) -> float:
+        """Committed spend for one organization on the current UTC day."""
+        day = _today_utc()
+        with self._read() as db:
+            row = db.execute(
+                """
+                SELECT COALESCE(SUM(actual_inr), 0) AS total
+                FROM budget_reservations
+                WHERE utc_day=? AND org_id=? AND status='committed'
+                """,
+                (day, org_id),
+            ).fetchone()
+            return round(max(0.0, float(row["total"] or 0.0)), 6)
+
+    def organization_reserved_today(self, org_id: str) -> float:
+        """Pending provider-call reservations for one organization."""
+        day = _today_utc()
+        with self._read() as db:
+            return round(
+                self._reserved_in_transaction(db, day, org_id=org_id),
+                6,
+            )
+
+    def organization_remaining_today(self, org_id: str, cap_inr: float) -> float:
+        """Remaining headroom under an organization-specific daily cap."""
+        cap = max(0.0, float(cap_inr))
+        spent = self.organization_spent_today(org_id)
+        reserved = self.organization_reserved_today(org_id)
+        return round(max(0.0, cap - spent - reserved), 6)
+
     def mission_spent_today(self, org_id: str, mission_id: str) -> float:
         day = _today_utc()
         with self._read() as db:
@@ -336,6 +366,7 @@ class DailyBudgetTracker:
         *,
         org_id: str = "",
         mission_id: str = "",
+        org_daily_cap_inr: float | None = None,
         mission_cap_inr: float | None = None,
         mission_spent_inr: float = 0.0,
         ttl_seconds: int = DEFAULT_RESERVATION_TTL_SECONDS,
@@ -375,6 +406,35 @@ class DailyBudgetTracker:
                     f"Global daily budget cap reached (₹{spent + pending:.4f} / "
                     f"₹{self.cap_inr:.2f}); requested reservation ₹{amount:.4f}."
                 )
+
+            if org_daily_cap_inr is not None and org_id:
+                organization_cap = max(0.0, float(org_daily_cap_inr))
+                if organization_cap <= 0:
+                    raise DailyBudgetExceededError(
+                        f"Organization daily budget cap is zero for {org_id!r}; hosted calls are disabled."
+                    )
+                organization_row = db.execute(
+                    """
+                    SELECT COALESCE(SUM(actual_inr), 0) AS actual,
+                           COALESCE(SUM(reserved_inr), 0) AS pending
+                    FROM budget_reservations
+                    WHERE utc_day=? AND org_id=?
+                      AND status IN ('committed', 'pending')
+                    """,
+                    (day, org_id),
+                ).fetchone()
+                organization_used = (
+                    float(organization_row["actual"] or 0.0)
+                    + float(organization_row["pending"] or 0.0)
+                )
+                if (
+                    organization_used >= organization_cap
+                    or organization_used + amount > organization_cap + 1e-9
+                ):
+                    raise DailyBudgetExceededError(
+                        f"Organization daily budget cap reached for {org_id!r} "
+                        f"(₹{organization_used:.4f} / ₹{organization_cap:.2f})."
+                    )
 
             if mission_cap is not None and org_id and mission_id:
                 if mission_cap <= 0:
