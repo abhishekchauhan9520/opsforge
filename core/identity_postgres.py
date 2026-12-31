@@ -13,12 +13,24 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from core.database import engine as configured_engine
 from core.identity import (
-    DEFAULT_DEV_ORG_ID, AuthenticationError, AuthorizationError, BootstrapError,
-    Principal, _EMAIL_RE, _hash_password, _token_hash, verify_password,
+    _EMAIL_RE,
+    DEFAULT_DEV_ORG_ID,
+    AuthenticationError,
+    AuthorizationError,
+    BootstrapError,
+    Principal,
+    _hash_password,
+    _token_hash,
+    verify_password,
 )
 from core.models import (
-    AuthMembership, AuthOrganization, AuthSession, AuthUser,
-    Organization, OrganizationMember, User,
+    AuthMembership,
+    AuthOrganization,
+    AuthSession,
+    AuthUser,
+    Organization,
+    OrganizationMember,
+    User,
 )
 
 
