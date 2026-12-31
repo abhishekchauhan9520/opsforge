@@ -114,3 +114,36 @@ td { color:#bcc5d1; }
 .auth-card .launch:disabled{opacity:.55;cursor:not-allowed}
 @media(max-width:700px){.strip-actions .secondary{display:none}}
 @media(max-width:700px){.command-center{grid-template-columns:1fr}.active-mission-panel,.recent-panel,.gate-summary{grid-column:auto}.recent-panel{overflow-x:auto}.recent-table{min-width:520px}.shell{grid-template-columns:1fr}.rail{display:none}.command-strip{height:64px;grid-template-columns:1fr auto;padding:0 12px}.command{padding:0 9px}.command kbd{display:none}.strip-metrics{display:none}.content{padding:18px 12px 40px}.page-heading{height:58px}.page-heading h1,.route-header h1{font-size:24px}.grid-cards{grid-template-columns:1fr}.panel.hero{grid-column:auto}.route-shell{padding:18px 12px 40px}.route-header{height:58px}.trace-layout,.memory-layout,.gate-layout,.runbook-layout,.project-layout,.diff-layout{grid-template-columns:1fr}.trace-layout{display:flex;flex-direction:column}.dag-panel,.inspector{min-height:300px}.dag{grid-template-columns:repeat(2,minmax(100px,1fr));padding:12px}.trace-controls{height:auto;flex-wrap:wrap}.trace-controls input[type=text],.trace-controls input:not([type]){width:min(240px,55vw)}.stream-live,.stream-off{margin-left:0}.provider-grid{grid-template-columns:1fr}.table-panel{overflow-x:auto}.table-panel table{min-width:620px}.approval-actions{flex-wrap:wrap}.composer{width:100vw}.form-row{grid-template-columns:1fr}.route-header .secondary{height:34px;white-space:nowrap}.palette{margin-top:7vh}}
+
+
+/* Organization budget controls */
+.muted { color:var(--muted-foreground); font-size:12px; line-height:1.6; }
+.button-row { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.button-row button,.button-row a { text-decoration:none; }
+.primary { min-height:36px; border:1px solid var(--emerald); border-radius:7px; background:var(--emerald); color:#07110a; padding:0 14px; font-size:12px; font-weight:700; }
+.primary:disabled,.secondary:disabled { opacity:.55; cursor:not-allowed; }
+.stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(145px,1fr)); gap:12px; margin-top:20px; }
+.stat-grid>div { min-width:0; border:1px solid var(--line); border-radius:7px; background:#0d1117; padding:13px; }
+.stat-grid small { display:block; color:var(--muted-foreground); font:10px monospace; letter-spacing:.06em; }
+.stat-grid strong { display:block; margin-top:8px; color:var(--text); font-size:18px; font-variant-numeric:tabular-nums; }
+.policy-form { display:grid; gap:16px; margin-top:16px; }
+.policy-form label { display:grid; gap:7px; color:#9da7b6; font-size:11px; }
+.policy-form input:not([type=checkbox]) { width:100%; min-height:40px; border:1px solid var(--line); border-radius:7px; background:#0b0e13; color:var(--text); padding:0 11px; outline:none; }
+.policy-form input:focus-visible { outline:2px solid var(--cyan); outline-offset:1px; }
+.policy-form-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; }
+.checkbox-line { display:flex!important; align-items:center; gap:9px!important; width:max-content; }
+.checkbox-line input { accent-color:var(--emerald); }
+.policy-list { display:grid; gap:10px; margin-top:16px; }
+.policy-card { display:flex; align-items:center; justify-content:space-between; gap:16px; border:1px solid var(--line); border-radius:8px; background:#0d1117; padding:14px; }
+.policy-title { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+.policy-title h3 { margin:0; color:var(--text); font-size:13px; }
+.policy-card p { margin:8px 0 0; }
+.status-pill { display:inline-flex; align-items:center; border:1px solid var(--line); border-radius:999px; padding:4px 8px; color:var(--muted-foreground); font:9px monospace; text-transform:uppercase; letter-spacing:.08em; }
+.status-pill.active { border-color:rgba(81,200,120,.45); color:var(--emerald); background:rgba(81,200,120,.07); }
+.policy-form+ul,.panel>ul { color:var(--muted-foreground); font-size:12px; line-height:1.8; padding-left:20px; }
+@media(max-width:700px) {
+  .policy-form-grid { grid-template-columns:1fr; }
+  .policy-card { align-items:flex-start; flex-direction:column; }
+  .stat-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .route-header { gap:10px; }
+}
