@@ -954,14 +954,9 @@ def audit_summary(principal: Principal = Depends(require("audit_read"))) -> dict
     from core.audit import shared_audit_log
 
     audit = shared_audit_log()
-    verification = audit.verify()
-    records = []
-    for record in audit.records(limit=500):
-        details = record.get("details", {})
-        org_id = details.get("org_id") if isinstance(details, dict) else None
-        if org_id == principal.org_id or (org_id is None and _legacy_visible(principal)):
-            records.append(record)
-    return {"verification": verification, "records": records[:100], "scope": principal.org_id}
+    verification = audit.verify(org_id=principal.org_id)
+    records = audit.records(limit=100, org_id=principal.org_id)
+    return {"verification": verification, "records": records, "scope": principal.org_id}
 
 
 @app.get("/api/memory/search")
