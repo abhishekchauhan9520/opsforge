@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
+
+_GITHUB_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class SQLiteMemory:
@@ -76,7 +79,45 @@ class SQLiteMemory:
             }
             if "org_id" not in project_columns:
                 db.execute("ALTER TABLE projects ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'")
+            if "github_repository" not in project_columns:
+                db.execute("ALTER TABLE projects ADD COLUMN github_repository TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS idx_projects_org ON projects(org_id, created_utc)")
+            db.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_github_repository
+                ON projects(github_repository)
+                WHERE github_repository IS NOT NULL
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    repository TEXT NOT NULL,
+                    org_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    mission_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    created_utc TEXT NOT NULL
+                )
+                """
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_github_deliveries_project "
+                "ON github_webhook_deliveries(org_id, project_id, created_utc)"
+            )
+
+    @staticmethod
+    def normalize_github_repository(repository: str | None) -> str | None:
+        """Normalize an explicitly configured GitHub repository to owner/repo."""
+        value = (repository or "").strip()
+        if not value:
+            return None
+        value = value.removeprefix("https://github.com/").removesuffix(".git").strip("/")
+        if not _GITHUB_REPOSITORY_RE.fullmatch(value):
+            raise ValueError("github_repository must be a GitHub owner/repository or HTTPS repository URL")
+        owner, name = value.split("/", 1)
+        return f"{owner.lower()}/{name.lower()}"
 
     def upsert_project(
         self,
@@ -88,6 +129,15 @@ class SQLiteMemory:
     ) -> None:
         from core.state import utc_now_iso
 
+        clean_metadata = dict(metadata or {})
+        github_repository = self.normalize_github_repository(
+            str(clean_metadata.get("github_repository", "") or "")
+        )
+        if github_repository:
+            clean_metadata["github_repository"] = github_repository
+        else:
+            clean_metadata.pop("github_repository", None)
+
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
@@ -96,20 +146,44 @@ class SQLiteMemory:
             if existing is not None and str(existing["org_id"]) != org_id:
                 db.rollback()
                 raise ValueError("project_id is already in use")
-            if existing is None:
-                db.execute(
-                    """
-                    INSERT INTO projects(project_id, name, metadata_json, created_utc, org_id)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (project_id, name, json.dumps(metadata or {}, ensure_ascii=False), utc_now_iso(), org_id),
-                )
-            else:
-                db.execute(
-                    "UPDATE projects SET name=?, metadata_json=? WHERE project_id=? AND org_id=?",
-                    (name, json.dumps(metadata or {}, ensure_ascii=False), project_id, org_id),
-                )
-            db.commit()
+            try:
+                if existing is None:
+                    db.execute(
+                        """
+                        INSERT INTO projects(
+                            project_id, name, metadata_json, created_utc, org_id, github_repository
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            project_id,
+                            name,
+                            json.dumps(clean_metadata, ensure_ascii=False),
+                            utc_now_iso(),
+                            org_id,
+                            github_repository,
+                        ),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE projects
+                        SET name=?, metadata_json=?, github_repository=?
+                        WHERE project_id=? AND org_id=?
+                        """,
+                        (
+                            name,
+                            json.dumps(clean_metadata, ensure_ascii=False),
+                            github_repository,
+                            project_id,
+                            org_id,
+                        ),
+                    )
+                db.commit()
+            except sqlite3.IntegrityError as exc:
+                db.rollback()
+                raise ValueError(
+                    "GitHub repository is already connected to another OpsForge project"
+                ) from exc
 
     def list_projects(self, *, org_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as db:
@@ -136,6 +210,92 @@ class SQLiteMemory:
             })
         return projects
 
+    def find_project_by_github_repository(
+        self,
+        repository: str,
+    ) -> dict[str, Any] | None:
+        """Find the one tenant/project bound to a canonical GitHub owner/repo."""
+        normalized = self.normalize_github_repository(repository)
+        if normalized is None:
+            return None
+        with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT project_id, name, metadata_json, created_utc, org_id
+                FROM projects WHERE github_repository=?
+                """,
+                (normalized,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            metadata = json.loads(row["metadata_json"])
+        except json.JSONDecodeError:
+            metadata = {}
+        return {
+            "project_id": str(row["project_id"]),
+            "name": str(row["name"]),
+            "metadata": metadata if isinstance(metadata, dict) else {},
+            "created_utc": str(row["created_utc"]),
+            "org_id": str(row["org_id"]),
+            "github_repository": normalized,
+        }
+
+    def register_github_delivery(
+        self,
+        *,
+        delivery_id: str,
+        repository: str,
+        org_id: str,
+        project_id: str,
+        mission_id: str,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record a signed webhook delivery once and reject key/content collisions."""
+        delivery = (delivery_id or "").strip()
+        if not delivery or len(delivery) > 128:
+            raise ValueError("GitHub delivery identifier is missing or invalid")
+        normalized = self.normalize_github_repository(repository)
+        if normalized is None:
+            raise ValueError("GitHub repository is missing or invalid")
+
+        from core.state import utc_now_iso
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM github_webhook_deliveries WHERE delivery_id=?",
+                (delivery,),
+            ).fetchone()
+            if existing is not None:
+                record = dict(existing)
+                expected = (normalized, org_id, project_id, mission_id)
+                actual = (
+                    str(record["repository"]),
+                    str(record["org_id"]),
+                    str(record["project_id"]),
+                    str(record["mission_id"]),
+                )
+                if actual != expected:
+                    db.rollback()
+                    raise ValueError("GitHub delivery identifier was reused with different event data")
+                db.commit()
+                return False, record
+
+            db.execute(
+                """
+                INSERT INTO github_webhook_deliveries(
+                    delivery_id, repository, org_id, project_id, mission_id, status, created_utc
+                ) VALUES (?, ?, ?, ?, ?, 'queued', ?)
+                """,
+                (delivery, normalized, org_id, project_id, mission_id, utc_now_iso()),
+            )
+            row = db.execute(
+                "SELECT * FROM github_webhook_deliveries WHERE delivery_id=?",
+                (delivery,),
+            ).fetchone()
+            db.commit()
+            return True, dict(row) if row is not None else {}
+
     def delete_project(self, project_id: str, *, org_id: str | None = None) -> bool:
         """Delete a project only if no mission or incident rows reference it."""
         with self._connect() as db:
@@ -155,7 +315,11 @@ class SQLiteMemory:
             incident_count = db.execute(
                 "SELECT COUNT(*) FROM incidents WHERE project_id=?", (project_id,)
             ).fetchone()[0]
-            if mission_count or incident_count:
+            delivery_count = db.execute(
+                "SELECT COUNT(*) FROM github_webhook_deliveries WHERE project_id=?",
+                (project_id,),
+            ).fetchone()[0]
+            if mission_count or incident_count or delivery_count:
                 return False
             cursor = db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
             return cursor.rowcount == 1
