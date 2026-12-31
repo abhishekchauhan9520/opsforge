@@ -70,6 +70,7 @@ The import is transactional; failure rolls back all inserted rows. PostgreSQL cr
 ## Backup
 
 - Back up `runs/`, `opsforge.db`, and provider configuration separately.
+- Preserve `runs/_daily_budget.sqlite3` with `runs/_daily_budget.json`; SQLite is now the authoritative spend and reservation ledger.
 - Preserve `memory_index.json` until SQLite migration verification succeeds.
 - Restore mission JSON and SQLite database before restarting workers.
 
