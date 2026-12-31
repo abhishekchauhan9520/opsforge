@@ -146,10 +146,90 @@ export async function getMissions(): Promise<MissionJob[]> {
   return (await response.json()).missions ?? [];
 }
 
-export async function getBudget(): Promise<Record<string, number>> {
+export type BudgetSummary = {
+  daily_spend_inr: number;
+  daily_reserved_inr: number;
+  daily_remaining_inr: number | null;
+  daily_cap_inr: number | null;
+  per_mission_cap_inr: number | null;
+  worker_step_cap: number | null;
+  active_policy_count: number;
+  historical_mission_spend_inr: number;
+  historical_mission_count: number;
+  scope: string;
+  budget_scope: "organization";
+};
+
+export type BudgetPolicy = {
+  id: string;
+  name: string;
+  daily_cap_inr: number;
+  per_mission_cap_inr: number;
+  worker_step_cap: number;
+  is_active: boolean;
+  created_at: string;
+};
+
+export type BudgetPolicyInput = {
+  name: string;
+  daily_cap_inr: number;
+  per_mission_cap_inr: number;
+  worker_step_cap: number;
+  is_active: boolean;
+};
+
+export type BudgetPolicyList = {
+  policies: BudgetPolicy[];
+  effective: {
+    daily_cap_inr: number;
+    per_mission_cap_inr: number;
+    worker_step_cap: number;
+    policy_count: number;
+  } | null;
+  migration_required: boolean;
+};
+
+export async function getBudget(): Promise<BudgetSummary> {
   const response = await apiFetch("/api/budget");
   if (!response.ok) throw await apiError(response, "Budget summary failed");
   return response.json();
+}
+
+export async function getBudgetPolicies(): Promise<BudgetPolicyList> {
+  const response = await apiFetch("/api/budget/policies");
+  if (!response.ok) throw await apiError(response, "Budget policies failed");
+  return response.json();
+}
+
+export async function createBudgetPolicy(payload: BudgetPolicyInput): Promise<BudgetPolicy> {
+  const response = await apiFetch("/api/budget/policies", {
+    method: "POST",
+    headers: mutationHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw await apiError(response, "Budget policy creation failed");
+  return (await response.json()).policy;
+}
+
+export async function updateBudgetPolicy(
+  policyId: string,
+  payload: BudgetPolicyInput,
+): Promise<BudgetPolicy> {
+  const response = await apiFetch("/api/budget/policies/" + encodeURIComponent(policyId), {
+    method: "PUT",
+    headers: mutationHeaders(),
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw await apiError(response, "Budget policy update failed");
+  return (await response.json()).policy;
+}
+
+export async function deactivateBudgetPolicy(policyId: string): Promise<void> {
+  const response = await apiFetch("/api/budget/policies/" + encodeURIComponent(policyId), {
+    method: "DELETE",
+    headers: mutationHeaders(false),
+  });
+  if (!response.ok) throw await apiError(response, "Budget policy deactivation failed");
 }
 
 export async function getAudit(): Promise<{verification: Record<string, unknown>; records: Array<Record<string, unknown>>}> {
