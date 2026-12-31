@@ -14,7 +14,10 @@ The API identity store owns:
 - `auth_sessions`
 
 These tables contain login identities, password hashes, memberships, and hashed
-session tokens. They are managed by `core.identity.IdentityStore`, not by Alembic.
+session tokens. They are accessed through `core.identity.IdentityStore`:
+SQLite creates them through its transactional startup initializer, while
+PostgreSQL creates them through Alembic revision `91f4c2a81d77` and uses
+`core.identity_postgres.PostgresIdentityStore`.
 
 ## Local-memory tables
 
@@ -81,25 +84,28 @@ tenant foreign keys can reference them. Bootstrap, provisioning, member
 creation, and development-principal creation run their targeted mirror inside
 the same SQLite transaction as the authentication mutation.
 
-The current mirror is deliberately SQLite-specific. A PostgreSQL deployment
-uses the separately configured SQLAlchemy database while the legacy identity
-store remains SQLite-backed; do not assume cross-database identity mirroring.
-A PostgreSQL-native identity adapter and transactional cross-store migration
-are still required before treating PostgreSQL as a fully unified identity and
-durable-data backend.
+For PostgreSQL, `PostgresIdentityStore` uses SQLAlchemy transactions against
+the configured `OPSFORGE_DATABASE_URL`. Each auth mutation mirrors the same
+organization/user IDs and role into the durable ORM tables in that same
+transaction. There is no SQLite identity sidecar in PostgreSQL mode. The
+PostgreSQL identity store refuses to start if its Alembic tables are missing;
+run `alembic upgrade head` before starting the API.
 
 The online Alembic runner performs both the identity-store and
 `SQLiteMemory` preflights before executing schema revisions against SQLite.
 This ordering moves legacy authentication tables to `auth_*` and legacy
 local-memory tables to `memory_*` before the initial durable-data migration
 creates its own unprefixed `organizations`, `users`, `projects`, and
-`missions` tables. PostgreSQL migrations skip this SQLite-specific preflight.
+`missions` tables. PostgreSQL migrations skip this SQLite-specific rename
+preflight and apply the portable `auth_*` schema through revision
+`91f4c2a81d77`.
 
-The local project registry mirrors a project into the durable ORM `projects`
-table when the tenant's durable `organizations` row is present. This gives
-durable missions a valid `project_id` foreign key while keeping local incident
-memory isolated. The current project/identity bridge is SQLite-specific; the
-PostgreSQL-native identity and project bridge remains a required follow-on.
+The local project registry and mission queue are still SQLite-backed, including
+the GitHub webhook delivery ledger. PostgreSQL mode therefore supports native
+authentication plus durable ORM identity/tenant records, but it is not yet a
+fully unified PostgreSQL project-registry, queue, or webhook deployment. The
+GitHub Actions webhook intentionally returns HTTP 503 on PostgreSQL until
+those remaining adapters are implemented.
 
 ## Operational requirements
 
