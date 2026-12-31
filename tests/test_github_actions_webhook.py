@@ -146,3 +146,26 @@ def test_webhook_fails_closed_when_secret_is_not_configured(
 
     assert response.status_code == 503
     assert queue.list() == []
+
+
+def test_mission_enqueue_is_idempotent_across_queue_instances(tmp_path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    database_path = tmp_path / "concurrent-webhook.db"
+    barrier = Barrier(6)
+    queues = [MissionQueue(database_path) for _ in range(6)]
+
+    def submit(index: int) -> dict[str, Any]:
+        barrier.wait(timeout=10)
+        return queues[index].submit(
+            "mission_github_concurrent",
+            {"user_goal": "Investigate the same GitHub Actions delivery"},
+            org_id="org_acme",
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        jobs = list(pool.map(submit, range(6)))
+
+    assert {job["mission_id"] for job in jobs} == {"mission_github_concurrent"}
+    assert len(MissionQueue(database_path).list(org_id="org_acme")) == 1
