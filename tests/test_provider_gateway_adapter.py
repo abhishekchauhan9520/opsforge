@@ -168,3 +168,35 @@ def test_hosted_provider_cost_is_estimated_not_free(tmp_path) -> None:
     assert state.total_inr() > 0.0
     # Daily-cap accounting: the estimated spend must reach the shared daily tracker.
     assert tracker.spent_today() >= state.total_inr()
+
+
+def test_local_compute_is_not_charged_or_blocked_by_hosted_budget(tmp_path) -> None:
+    class LocalComputeProvider(MockProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self._info = type(self._info)(
+                name="local-compute",
+                model="local-model",
+                capabilities=self._info.capabilities,
+                health_status="available",
+                privacy_classification="local",
+                cost_category="local_compute",
+            )
+
+    from core.budget import DailyBudgetTracker
+
+    tracker = DailyBudgetTracker(cap_inr=1.0, state_file=tmp_path / "budget.json")
+    tracker.record_spend(1.0)  # Hosted spend cap is already exhausted.
+    state = OpsState(mission_id="mission_adapter_local")
+    gateway = ProviderGatewayAdapter(LocalComputeProvider(), budget_tracker=tracker)
+
+    response = gateway.chat_v2(
+        model="local-model",
+        messages=[{"role": "user", "content": "run locally"}],
+        agent="supervisor",
+        state=state,
+    )
+
+    assert response.choices[0].message.content == "mock response"
+    assert state.total_inr() == 0.0
+    assert tracker.spent_today() == 1.0
