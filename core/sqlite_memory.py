@@ -97,11 +97,23 @@ class SQLiteMemory:
                     org_id TEXT NOT NULL,
                     project_id TEXT NOT NULL,
                     mission_id TEXT NOT NULL,
+                    event_fingerprint TEXT NOT NULL DEFAULT '',
                     status TEXT NOT NULL DEFAULT 'queued',
                     created_utc TEXT NOT NULL
                 )
                 """
             )
+            delivery_columns = {
+                row[1]
+                for row in db.execute(
+                    "PRAGMA table_info(github_webhook_deliveries)"
+                ).fetchall()
+            }
+            if "event_fingerprint" not in delivery_columns:
+                db.execute(
+                    "ALTER TABLE github_webhook_deliveries "
+                    "ADD COLUMN event_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_github_deliveries_project "
                 "ON github_webhook_deliveries(org_id, project_id, created_utc)"
@@ -254,6 +266,7 @@ class SQLiteMemory:
         org_id: str,
         project_id: str,
         mission_id: str,
+        event_fingerprint: str = "",
     ) -> tuple[bool, dict[str, Any]]:
         """Record a signed webhook delivery once and reject key/content collisions."""
         delivery = (delivery_id or "").strip()
@@ -273,12 +286,19 @@ class SQLiteMemory:
             ).fetchone()
             if existing is not None:
                 record = dict(existing)
-                expected = (normalized, org_id, project_id, mission_id)
+                expected = (
+                    normalized,
+                    org_id,
+                    project_id,
+                    mission_id,
+                    event_fingerprint,
+                )
                 actual = (
                     str(record["repository"]),
                     str(record["org_id"]),
                     str(record["project_id"]),
                     str(record["mission_id"]),
+                    str(record["event_fingerprint"]),
                 )
                 if actual != expected:
                     db.rollback()
@@ -289,10 +309,19 @@ class SQLiteMemory:
             db.execute(
                 """
                 INSERT INTO github_webhook_deliveries(
-                    delivery_id, repository, org_id, project_id, mission_id, status, created_utc
-                ) VALUES (?, ?, ?, ?, ?, 'queued', ?)
+                    delivery_id, repository, org_id, project_id, mission_id,
+                    event_fingerprint, status, created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
                 """,
-                (delivery, normalized, org_id, project_id, mission_id, utc_now_iso()),
+                (
+                    delivery,
+                    normalized,
+                    org_id,
+                    project_id,
+                    mission_id,
+                    event_fingerprint,
+                    utc_now_iso(),
+                ),
             )
             row = db.execute(
                 "SELECT * FROM github_webhook_deliveries WHERE delivery_id=?",
