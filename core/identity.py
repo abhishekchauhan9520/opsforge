@@ -1,4 +1,4 @@
-"""Organization membership, sessions, and request principals for OpsForge.
+"""Organization membership, auth_sessions, and request principals for OpsForge.
 
 This module is the single source of truth for "who is calling" and "which
 organization do they belong to". Route handlers must derive roles from a
@@ -122,7 +122,7 @@ class Principal:
 
 
 class IdentityStore:
-    """SQLite implementation of organizations, memberships, and sessions."""
+    """SQLite implementation of auth_organizations, auth_memberships, and auth_sessions."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else _db_path()
@@ -136,53 +136,135 @@ class IdentityStore:
         connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
+    @staticmethod
+    def _table_columns(db: sqlite3.Connection, table_name: str) -> set[str]:
+        """Return columns for an existing SQLite table, or an empty set."""
+        rows = db.execute(f'PRAGMA table_info("{table_name}")').fetchall()
+        return {str(row["name"]) for row in rows}
+
+    def _move_legacy_auth_table(
+        self,
+        db: sqlite3.Connection,
+        *,
+        legacy_name: str,
+        auth_name: str,
+        identity_column: str,
+    ) -> None:
+        """Move an old authentication table out of the durable-data namespace.
+
+        Older OpsForge versions stored identity tables as organizations/users/
+        memberships/sessions. Those names now belong to the SQLAlchemy durable
+        schema. A legacy table is identified by its legacy primary-key column,
+        then renamed in place so foreign keys, indexes, password hashes, and
+        active sessions remain intact.
+        """
+        legacy_columns = self._table_columns(db, legacy_name)
+        if identity_column not in legacy_columns:
+            return
+
+        if self._table_columns(db, auth_name):
+            raise RuntimeError(
+                f"cannot migrate legacy {legacy_name!r}: both {legacy_name!r} and "
+                f"{auth_name!r} already exist; back up the database and reconcile "
+                "the duplicate authentication tables before starting OpsForge"
+            )
+
+        db.execute(f'ALTER TABLE "{legacy_name}" RENAME TO "{auth_name}"')
+
     def _initialize(self) -> None:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS organizations (
-                    org_id TEXT PRIMARY KEY,
-                    slug TEXT NOT NULL UNIQUE,
-                    name TEXT NOT NULL,
-                    created_utc TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS users (
-                    user_id TEXT PRIMARY KEY,
-                    email TEXT NOT NULL UNIQUE,
-                    display_name TEXT NOT NULL,
-                    password_hash TEXT NOT NULL DEFAULT '',
-                    created_utc TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS memberships (
-                    org_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    created_utc TEXT NOT NULL,
-                    PRIMARY KEY (org_id, user_id),
-                    FOREIGN KEY (org_id) REFERENCES organizations(org_id),
-                    FOREIGN KEY (user_id) REFERENCES users(user_id)
-                );
-                CREATE TABLE IF NOT EXISTS sessions (
-                    token_hash TEXT PRIMARY KEY,
-                    user_id TEXT NOT NULL,
-                    org_id TEXT NOT NULL,
-                    created_utc TEXT NOT NULL,
-                    expires_utc TEXT NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0,
-                    FOREIGN KEY (user_id) REFERENCES users(user_id),
-                    FOREIGN KEY (org_id) REFERENCES organizations(org_id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
-                """
-            )
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                # Move legacy identity tables first. SQLite updates their
+                # foreign-key references automatically when a parent is renamed.
+                self._move_legacy_auth_table(
+                    db,
+                    legacy_name="organizations",
+                    auth_name="auth_organizations",
+                    identity_column="org_id",
+                )
+                self._move_legacy_auth_table(
+                    db,
+                    legacy_name="users",
+                    auth_name="auth_users",
+                    identity_column="user_id",
+                )
+                self._move_legacy_auth_table(
+                    db,
+                    legacy_name="memberships",
+                    auth_name="auth_memberships",
+                    identity_column="org_id",
+                )
+                self._move_legacy_auth_table(
+                    db,
+                    legacy_name="sessions",
+                    auth_name="auth_sessions",
+                    identity_column="token_hash",
+                )
+
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS auth_organizations (
+                        org_id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        created_utc TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS auth_users (
+                        user_id TEXT PRIMARY KEY,
+                        email TEXT NOT NULL UNIQUE,
+                        display_name TEXT NOT NULL,
+                        password_hash TEXT NOT NULL DEFAULT '',
+                        created_utc TEXT NOT NULL
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS auth_memberships (
+                        org_id TEXT NOT NULL,
+                        user_id TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        created_utc TEXT NOT NULL,
+                        PRIMARY KEY (org_id, user_id),
+                        FOREIGN KEY (org_id) REFERENCES auth_organizations(org_id),
+                        FOREIGN KEY (user_id) REFERENCES auth_users(user_id)
+                    )
+                    """
+                )
+                db.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS auth_sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        user_id TEXT NOT NULL,
+                        org_id TEXT NOT NULL,
+                        created_utc TEXT NOT NULL,
+                        expires_utc TEXT NOT NULL,
+                        revoked INTEGER NOT NULL DEFAULT 0,
+                        FOREIGN KEY (user_id) REFERENCES auth_users(user_id),
+                        FOREIGN KEY (org_id) REFERENCES auth_organizations(org_id)
+                    )
+                    """
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_user ON auth_sessions(user_id)"
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
 
     # ------------------------------------------------------------------
     # Bootstrap and account management
     # ------------------------------------------------------------------
     def organization_count(self) -> int:
         with self._connect() as db:
-            return int(db.execute("SELECT COUNT(*) FROM organizations").fetchone()[0])
+            return int(db.execute("SELECT COUNT(*) FROM auth_organizations").fetchone()[0])
 
     def bootstrap_organization(
         self,
@@ -211,19 +293,19 @@ class IdentityStore:
         user_id = f"usr_{uuid.uuid4().hex[:12]}"
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT COUNT(*) FROM organizations").fetchone()[0] > 0:
+            if db.execute("SELECT COUNT(*) FROM auth_organizations").fetchone()[0] > 0:
                 db.rollback()
                 raise BootstrapError("bootstrap is only available before the first organization exists")
             db.execute(
-                "INSERT INTO organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
+                "INSERT INTO auth_organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
                 (org_id, org_slug, org_name, now),
             )
             db.execute(
-                "INSERT INTO users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO auth_users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
                 (user_id, email, display_name, _hash_password(password), now),
             )
             db.execute(
-                "INSERT INTO memberships(org_id, user_id, role, created_utc) VALUES (?, ?, 'owner', ?)",
+                "INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, 'owner', ?)",
                 (org_id, user_id, now),
             )
             db.commit()
@@ -266,21 +348,21 @@ class IdentityStore:
         with self._connect() as db:
             try:
                 db.execute(
-                    "INSERT INTO organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
+                    "INSERT INTO auth_organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
                     (org_id, org_slug, org_name, now),
                 )
             except sqlite3.IntegrityError as exc:
                 raise BootstrapError("organization slug is already in use") from exc
-            existing = db.execute("SELECT user_id FROM users WHERE email=?", (email,)).fetchone()
+            existing = db.execute("SELECT user_id FROM auth_users WHERE email=?", (email,)).fetchone()
             if existing is not None:
                 user_id = str(existing["user_id"])
             else:
                 db.execute(
-                    "INSERT INTO users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO auth_users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
                     (user_id, email, display_name, _hash_password(password), now),
                 )
             db.execute(
-                "INSERT INTO memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)",
+                "INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)",
                 (org_id, user_id, role, now),
             )
         return Principal(
@@ -304,18 +386,18 @@ class IdentityStore:
             raise ValueError("a valid email address is required")
         now = utc_now_iso()
         with self._connect() as db:
-            row = db.execute("SELECT user_id FROM users WHERE email=?", (email,)).fetchone()
+            row = db.execute("SELECT user_id FROM auth_users WHERE email=?", (email,)).fetchone()
             if row is None:
                 user_id = f"usr_{uuid.uuid4().hex[:12]}"
                 db.execute(
-                    "INSERT INTO users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO auth_users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, ?, ?)",
                     (user_id, email, display_name.strip() or email.split("@")[0], _hash_password(password) if password else "", now),
                 )
             else:
                 user_id = str(row["user_id"])
             db.execute(
                 """
-                INSERT INTO memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)
+                INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)
                 ON CONFLICT(org_id, user_id) DO UPDATE SET role=excluded.role
                 """,
                 (org_id, user_id, role, now),
@@ -323,7 +405,7 @@ class IdentityStore:
         return user_id
 
     # ------------------------------------------------------------------
-    # Login and sessions
+    # Login and auth_sessions
     # ------------------------------------------------------------------
     def authenticate(self, *, org_slug: str, email: str, password: str) -> Principal:
         org_slug = org_slug.strip().lower()
@@ -333,9 +415,9 @@ class IdentityStore:
                 """
                 SELECT u.user_id, u.email, u.display_name, u.password_hash,
                        o.org_id, o.slug AS org_slug, m.role
-                FROM organizations o
-                JOIN memberships m ON m.org_id = o.org_id
-                JOIN users u ON u.user_id = m.user_id
+                FROM auth_organizations o
+                JOIN auth_memberships m ON m.org_id = o.org_id
+                JOIN auth_users u ON u.user_id = m.user_id
                 WHERE o.slug = ? AND u.email = ?
                 """,
                 (org_slug, email),
@@ -359,7 +441,7 @@ class IdentityStore:
         now = datetime.now(UTC)
         with self._connect() as db:
             db.execute(
-                "INSERT INTO sessions(token_hash, user_id, org_id, created_utc, expires_utc, revoked) VALUES (?, ?, ?, ?, ?, 0)",
+                "INSERT INTO auth_sessions(token_hash, user_id, org_id, created_utc, expires_utc, revoked) VALUES (?, ?, ?, ?, ?, 0)",
                 (_token_hash(token), principal.user_id, principal.org_id, now.isoformat(), (now + timedelta(seconds=ttl)).isoformat()),
             )
         return token
@@ -372,10 +454,10 @@ class IdentityStore:
                 """
                 SELECT s.expires_utc, s.revoked, u.user_id, u.email, u.display_name,
                        o.org_id, o.slug AS org_slug, m.role
-                FROM sessions s
-                JOIN users u ON u.user_id = s.user_id
-                JOIN organizations o ON o.org_id = s.org_id
-                JOIN memberships m ON m.org_id = s.org_id AND m.user_id = s.user_id
+                FROM auth_sessions s
+                JOIN auth_users u ON u.user_id = s.user_id
+                JOIN auth_organizations o ON o.org_id = s.org_id
+                JOIN auth_memberships m ON m.org_id = s.org_id AND m.user_id = s.user_id
                 WHERE s.token_hash = ?
                 """,
                 (_token_hash(token),),
@@ -402,7 +484,7 @@ class IdentityStore:
         if not token:
             return
         with self._connect() as db:
-            db.execute("UPDATE sessions SET revoked=1 WHERE token_hash=?", (_token_hash(token),))
+            db.execute("UPDATE auth_sessions SET revoked=1 WHERE token_hash=?", (_token_hash(token),))
 
     # ------------------------------------------------------------------
     # OIDC membership resolution
@@ -418,9 +500,9 @@ class IdentityStore:
             row = db.execute(
                 """
                 SELECT u.user_id, u.email, u.display_name, o.org_id, o.slug AS org_slug, m.role
-                FROM organizations o
-                JOIN memberships m ON m.org_id = o.org_id
-                JOIN users u ON u.user_id = m.user_id
+                FROM auth_organizations o
+                JOIN auth_memberships m ON m.org_id = o.org_id
+                JOIN auth_users u ON u.user_id = m.user_id
                 WHERE o.slug = ? AND u.email = ?
                 """,
                 (org_slug, email),
@@ -449,16 +531,16 @@ class IdentityStore:
         user_id = "usr_dev"
         with self._connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
+                "INSERT OR IGNORE INTO auth_organizations(org_id, slug, name, created_utc) VALUES (?, ?, ?, ?)",
                 (DEFAULT_DEV_ORG_ID, org_slug, org_name, now),
             )
             db.execute(
-                "INSERT OR IGNORE INTO users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, '', ?)",
+                "INSERT OR IGNORE INTO auth_users(user_id, email, display_name, password_hash, created_utc) VALUES (?, ?, ?, '', ?)",
                 (user_id, "dev@opsforge.local", "Local Developer", now),
             )
             db.execute(
                 """
-                INSERT INTO memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)
+                INSERT INTO auth_memberships(org_id, user_id, role, created_utc) VALUES (?, ?, ?, ?)
                 ON CONFLICT(org_id, user_id) DO UPDATE SET role=excluded.role
                 """,
                 (DEFAULT_DEV_ORG_ID, user_id, role, now),
