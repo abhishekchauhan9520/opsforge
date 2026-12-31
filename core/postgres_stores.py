@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from core.database import engine as configured_engine
 from core.models import (
     GitHubWebhookDelivery,
+    Mission,
     Organization,
     Project,
 )
@@ -67,8 +68,6 @@ class PostgresProjectStore:
         *,
         org_id: str = "default",
     ) -> None:
-        from core.mission_queue import utc_now_iso
-
         if not project_id or len(project_id) > 64:
             raise ValueError("project_id must contain between 1 and 64 characters")
         clean_metadata = dict(metadata or {})
@@ -230,7 +229,7 @@ class PostgresProjectStore:
                 session.flush()
                 result = as_dict(row)
             return True, result
-        except IntegrityError:
+        except IntegrityError as exc:
             # Re-read a concurrently inserted delivery after the losing
             # transaction rolls back, then apply the same fingerprint check.
             with self._sessions() as session:
@@ -248,5 +247,5 @@ class PostgresProjectStore:
                 if actual != expected:
                     raise ValueError(
                         "GitHub delivery identifier was reused with different event data"
-                    )
+                    ) from exc
                 return False, as_dict(existing)
