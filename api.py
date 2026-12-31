@@ -90,7 +90,7 @@ class ApprovalDecision(BaseModel):
 
 
 class ProjectRequest(BaseModel):
-    project_id: str = Field(min_length=1, max_length=128)
+    project_id: str = Field(min_length=1, max_length=64)
     name: str = Field(min_length=1, max_length=200)
     repository_scope: str = "."
     github_repository: str = Field(default="", max_length=200)
@@ -624,6 +624,7 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
     create_mission_record(
         mission_id=mission_id,
         org_id=str(project["org_id"]),
+        project_id=str(project["project_id"]),
         user_goal=user_goal,
         lifecycle_state="CREATED",
         status="queued",
