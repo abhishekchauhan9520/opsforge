@@ -123,3 +123,76 @@ def test_invalid_workflow_log_path_components_are_rejected() -> None:
 
     with pytest.raises(ValueError, match="identifier is invalid"):
         fetch_workflow_run_logs("../attacker", "repo", 12345)
+
+
+def test_private_repository_loader_uses_read_only_token_header(monkeypatch) -> None:
+    import io
+    import zipfile
+
+    from core.github_loader import fetch_public_github_repo
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("payments-commit/Dockerfile", "FROM node:20-alpine\\nUSER node\\n")
+    archive_bytes = archive_buffer.getvalue()
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.close()
+
+    requests: list[Any] = []
+
+    def fake_urlopen(request: Any, timeout: float) -> FakeResponse:
+        requests.append(request)
+        return FakeResponse(archive_bytes)
+
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    artifacts = fetch_public_github_repo(
+        "https://github.com/Acme/Payments/tree/" + "c" * 40,
+        token="github_read_token",
+    )
+
+    assert artifacts["Dockerfile"] == "FROM node:20-alpine\\nUSER node\\n"
+    assert requests[0].full_url == (
+        "https://api.github.com/repos/Acme/Payments/zipball/" + "c" * 40
+    )
+    assert requests[0].get_header("Authorization") == "Bearer github_read_token"
+    assert "github_read_token" not in requests[0].full_url
+
+
+def test_public_repository_loader_does_not_send_authorization_header(monkeypatch) -> None:
+    import io
+    import zipfile
+
+    from core.github_loader import fetch_public_github_repo
+
+    archive_buffer = io.BytesIO()
+    with zipfile.ZipFile(archive_buffer, "w", zipfile.ZIP_DEFLATED) as zipped:
+        zipped.writestr("payments-HEAD/Dockerfile", "FROM node:20-alpine\\n")
+    archive_bytes = archive_buffer.getvalue()
+
+    class FakeResponse(io.BytesIO):
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            self.close()
+
+    requests: list[Any] = []
+
+    def fake_urlopen(request: Any, timeout: float) -> FakeResponse:
+        requests.append(request)
+        return FakeResponse(archive_bytes)
+
+    import urllib.request
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    fetch_public_github_repo("https://github.com/Acme/Payments")
+
+    assert requests[0].full_url == "https://codeload.github.com/Acme/Payments/zip/HEAD"
+    assert requests[0].get_header("Authorization") is None
