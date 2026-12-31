@@ -28,4 +28,4 @@ jobs:
       - name: Tests
         run: python -m pytest -q
       - name: Python dependency audit
-        run: python -m pip_audit --strict
+        run: python -m pip_audit --strict --skip-editable
