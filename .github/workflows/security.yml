@@ -28,4 +28,7 @@ jobs:
       - name: Tests
         run: python -m pytest -q
       - name: Python dependency audit
-        run: python -m pip_audit --strict --skip-editable
+        run: |
+          # The project is installed editable for tests; audit third-party packages only.
+          python -m pip uninstall -y opsforge
+          python -m pip_audit --strict
