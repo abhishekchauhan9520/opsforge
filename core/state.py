@@ -131,6 +131,7 @@ class OpsState:
     mission_id: str = field(default_factory=lambda: new_id("mission"))
     org_id: str = "default"
     project_id: str = ""
+    github_actions: dict[str, Any] = field(default_factory=dict)
     user_goal: str = ""
     language: str = "English"
     cloud_target: str = "AWS"
