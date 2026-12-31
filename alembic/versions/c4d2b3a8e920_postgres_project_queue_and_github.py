@@ -26,29 +26,6 @@ def upgrade() -> None:
     )
 
     op.create_table(
-        "mission_jobs",
-        sa.Column("mission_id", sa.String(length=128), nullable=False),
-        sa.Column("org_id", sa.String(length=64), nullable=False),
-        sa.Column("status", sa.String(length=32), nullable=False),
-        sa.Column("payload", sa.JSON(), nullable=False),
-        sa.Column("lifecycle_state", sa.String(length=32), nullable=False),
-        sa.Column("created_utc", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("updated_utc", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("error", sa.Text(), nullable=False),
-        sa.Column("spend_inr", sa.Float(), nullable=False, server_default="0"),
-        sa.Column("worker_steps", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("cancelled", sa.Boolean(), nullable=False, server_default=sa.false()),
-        sa.Column("done", sa.Boolean(), nullable=False, server_default=sa.false()),
-        sa.Column("halt_reason", sa.Text(), nullable=False, server_default=""),
-        sa.ForeignKeyConstraint(
-            ["org_id"], ["organizations.id"], ondelete="CASCADE",
-            name="fk_mission_jobs_organization",
-        ),
-        sa.PrimaryKeyConstraint("mission_id"),
-    )
-    op.create_index("ix_mission_jobs_org_created", "mission_jobs", ["org_id", "created_utc"])
-
-    op.create_table(
         "github_webhook_deliveries",
         sa.Column("delivery_id", sa.String(length=128), nullable=False),
         sa.Column("repository", sa.String(length=255), nullable=False),
@@ -78,7 +55,5 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("ix_github_deliveries_org_project", table_name="github_webhook_deliveries")
     op.drop_table("github_webhook_deliveries")
-    op.drop_index("ix_mission_jobs_org_created", table_name="mission_jobs")
-    op.drop_table("mission_jobs")
     op.drop_index("uq_projects_github_repository", table_name="projects")
     op.drop_column("projects", "github_repository")
