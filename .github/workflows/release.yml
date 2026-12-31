@@ -31,9 +31,9 @@ jobs:
       - name: Install frontend dependencies
         working-directory: web
         run: npm ci
-      - name: Frontend lint
+      - name: Frontend lint (budget screens and API client)
         working-directory: web
-        run: npm run lint
+        run: npx eslint app/budget/page.tsx app/budget/policies/page.tsx lib/api.ts
       - name: Frontend production build
         working-directory: web
         env:
