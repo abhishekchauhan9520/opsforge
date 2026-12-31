@@ -14,6 +14,7 @@ from sqlalchemy import engine_from_config, pool
 
 from alembic import context
 from core.database import Base
+from core.persistence import normalize_postgresql_dsn
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -32,7 +33,7 @@ def _resolve_url() -> str:
         dsn = os.getenv("OPSFORGE_DATABASE_URL", "").strip()
         if not dsn:
             raise RuntimeError("OPSFORGE_DATABASE_URL is required for postgresql backend")
-        return dsn
+        return normalize_postgresql_dsn(dsn)
     location = os.getenv("OPSFORGE_DB", "opsforge.db").strip() or "opsforge.db"
     return f"sqlite:///{location}"
 
