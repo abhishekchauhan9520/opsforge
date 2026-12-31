@@ -17,6 +17,11 @@ depends_on = None
 
 
 def upgrade() -> None:
+    # SQLite keeps its existing, raw-SQL auth_* schema managed by IdentityStore.
+    # These ORM identity tables are the PostgreSQL-native authentication backend.
+    if op.get_bind().dialect.name == "sqlite":
+        return
+
     op.create_table(
         "auth_organizations",
         sa.Column("org_id", sa.String(length=64), nullable=False),
@@ -82,6 +87,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    if op.get_bind().dialect.name == "sqlite":
+        return
+
     op.drop_index("ix_auth_sessions_org_expiry", table_name="auth_sessions")
     op.drop_index("ix_auth_sessions_user", table_name="auth_sessions")
     op.drop_table("auth_sessions")
