@@ -52,6 +52,15 @@ class SQLiteMemory:
                 continue
             new_columns = cls._table_columns(db, new_name)
             if new_columns:
+                if old_name == "github_webhook_deliveries":
+                    # The durable ORM delivery table has tenant foreign keys;
+                    # the legacy memory ledger deliberately does not. Keep
+                    # both when the durable table is already installed.
+                    foreign_keys = db.execute(
+                        "PRAGMA foreign_key_list(github_webhook_deliveries)"
+                    ).fetchall()
+                    if foreign_keys:
+                        continue
                 raise RuntimeError(
                     f"Both legacy {old_name} and namespaced {new_name} tables exist; "
                     "back up the database and reconcile them before starting OpsForge."
