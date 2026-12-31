@@ -1,7 +1,7 @@
 """initial tenant-aware durable state
 
 Revision ID: 86109f95c2ba
-Revises: 
+Revises:
 Create Date: 2026-12-31 14:38:10.644795
 
 """
