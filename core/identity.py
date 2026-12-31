@@ -1,4 +1,4 @@
-"""Organization membership, auth_sessions, and request principals for OpsForge.
+"""Organization membership, sessions, and request principals for OpsForge.
 
 This module is the single source of truth for "who is calling" and "which
 organization do they belong to". Route handlers must derive roles from a
@@ -122,7 +122,7 @@ class Principal:
 
 
 class IdentityStore:
-    """SQLite implementation of auth_organizations, auth_memberships, and auth_sessions."""
+    """SQLite-backed identity store for organization membership and sessions."""
 
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = Path(db_path) if db_path is not None else _db_path()
