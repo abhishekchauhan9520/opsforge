@@ -173,6 +173,11 @@ class MissionJobRecord(Base):
     created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     error: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    spend_inr: Mapped[float] = mapped_column(default=0.0, nullable=False)
+    worker_steps: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cancelled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    done: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    halt_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
 
     __table_args__ = (Index("ix_mission_jobs_org_created", "org_id", "created_utc"),)
 
