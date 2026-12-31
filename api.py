@@ -13,6 +13,7 @@ Authentication and authorization are enforced at this boundary:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import uuid
@@ -89,9 +90,18 @@ class ApprovalDecision(BaseModel):
 
 
 class ProjectRequest(BaseModel):
-    project_id: str = Field(min_length=1)
-    name: str = Field(min_length=1)
+    project_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=200)
     repository_scope: str = "."
+    github_repository: str = Field(default="", max_length=200)
+
+
+class BudgetPolicyRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    daily_cap_inr: float = Field(default=50.0, ge=0.0)
+    per_mission_cap_inr: float = Field(default=5.0, ge=0.0)
+    worker_step_cap: int = Field(default=10, ge=0)
+    is_active: bool = True
 
 
 class BootstrapRequest(BaseModel):
@@ -124,7 +134,15 @@ async def request_context_middleware(request: Request, call_next):  # type: igno
     return response
 
 
-def _identity_store() -> IdentityStore:
+def _identity_store() -> Any:
+    """Select identity storage from the configured persistence backend."""
+    from core.persistence import persistence_profile
+
+    profile = persistence_profile()
+    if profile.backend == "postgresql":
+        from core.identity_postgres import PostgresIdentityStore
+
+        return PostgresIdentityStore()
     return IdentityStore()
 
 
@@ -366,7 +384,7 @@ def metrics() -> dict[str, Any]:
 # Mission scope helpers
 # ---------------------------------------------------------------------------
 def _job_for(principal: Principal, mission_id: str) -> dict[str, Any] | None:
-    job = _queue.get(mission_id)
+    job = _queue.get(mission_id, org_id=principal.org_id)
     if job is None:
         return None
     if str(job.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
@@ -379,7 +397,7 @@ def _legacy_visible(principal: Principal) -> bool:
 
 
 def _snapshot_for(principal: Principal, mission_id: str) -> dict[str, Any] | None:
-    job = _queue.get(mission_id)
+    job = _queue.get(mission_id, org_id=principal.org_id)
     if job is not None and str(job.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
         return None
     if job is None and not _legacy_visible(principal):
@@ -470,7 +488,7 @@ def list_missions(
             except (OSError, json.JSONDecodeError):
                 continue
             mission_id = str(state.get("mission_id", snapshot.stem))
-            existing = _queue.get(mission_id)
+            existing = _queue.get(mission_id, org_id=principal.org_id)
             if existing is not None and str(existing.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
                 continue
             ledger = state.get("ledger", []) or []
@@ -502,9 +520,379 @@ def get_mission(
     raise HTTPException(status_code=404, detail="mission not found")
 
 
+@app.post("/api/webhooks/github", status_code=202)
+async def github_actions_webhook(request: Request) -> dict[str, Any]:
+    """Accept signed GitHub Actions workflow failures and enqueue tenant-scoped triage."""
+    from core.github_actions import (
+        MAX_WEBHOOK_BODY_BYTES,
+        build_workflow_failure_summary,
+        parse_workflow_run_failure,
+        validate_github_delivery_id,
+        verify_github_webhook_signature,
+    )
+    from core.project_registry import get_project_registry
+
+    secret = os.getenv("OPSFORGE_GITHUB_WEBHOOK_SECRET", "").strip()
+    if not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub webhook integration is not configured",
+        )
+
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BODY_BYTES:
+        raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
+
+    body_buffer = bytearray()
+    async for chunk in request.stream():
+        if len(body_buffer) + len(chunk) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
+        body_buffer.extend(chunk)
+    body = bytes(body_buffer)
+
+    signature = request.headers.get("X-Hub-Signature-256", "")
+    if not verify_github_webhook_signature(body, signature, secret):
+        raise HTTPException(status_code=401, detail="invalid GitHub webhook signature")
+
+    event_name = request.headers.get("X-GitHub-Event", "")
+    if event_name != "workflow_run":
+        return {"accepted": True, "ignored": True, "reason": "unsupported_event"}
+
+    try:
+        parsed = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="invalid GitHub webhook JSON") from None
+
+    event = parse_workflow_run_failure(parsed)
+    if event is None:
+        return {"accepted": True, "ignored": True, "reason": "not_a_completed_workflow_failure"}
+
+    try:
+        delivery_id = validate_github_delivery_id(
+            request.headers.get("X-GitHub-Delivery", "")
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    store = get_project_registry()
+    project = store.find_project_by_github_repository(str(event["repository"]))
+    if project is None:
+        # Return 2xx to prevent GitHub retry storms; operators must register the
+        # repository on exactly one tenant project before event intake is active.
+        return {
+            "accepted": True,
+            "ignored": True,
+            "reason": "repository_not_registered",
+            "repository": event["repository"],
+        }
+
+    mission_digest = hashlib.sha256(delivery_id.encode("utf-8")).hexdigest()[:24]
+    mission_id = f"mission_github_{mission_digest}"
+    user_goal = (
+        f"Investigate a failed GitHub Actions workflow for {event['repository']} "
+        f"at commit {event['head_sha']}."
+    )
+    try:
+        max_inr = max(0.0, float(os.getenv("OPSFORGE_CI_MAX_INR", "5.0")))
+    except ValueError:
+        max_inr = 5.0
+
+    mission_payload = {
+        "mission_id": mission_id,
+        "project_id": str(project["project_id"]),
+        "user_goal": user_goal,
+        "language": "English",
+        "cloud_target": "AWS",
+        "raw_input": build_workflow_failure_summary(event),
+        "max_inr": max_inr,
+        "autonomy_level": "L2",
+        "github_actions": event,
+    }
+
+    try:
+        job = _queue.submit(
+            mission_id,
+            mission_payload,
+            org_id=str(project["org_id"]),
+        )
+        event_fingerprint = hashlib.sha256(
+            json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        created_delivery, delivery = store.register_github_delivery(
+            delivery_id=delivery_id,
+            repository=str(event["repository"]),
+            org_id=str(project["org_id"]),
+            project_id=str(project["project_id"]),
+            mission_id=mission_id,
+            event_fingerprint=event_fingerprint,
+        )
+    except (MissionScopeConflict, ValueError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    create_mission_record(
+        mission_id=mission_id,
+        org_id=str(project["org_id"]),
+        project_id=str(project["project_id"]),
+        user_goal=user_goal,
+        lifecycle_state="CREATED",
+        status="queued",
+        language="English",
+        cloud_target="AWS",
+        max_inr=max_inr,
+        autonomy_level="L2",
+    )
+
+    try:
+        from core.audit import shared_audit_log
+
+        shared_audit_log().append(
+            "github_workflow_failure_received",
+            actor="github_webhook",
+            org_id=str(project["org_id"]),
+            project_id=str(project["project_id"]),
+            mission_id=mission_id,
+            delivery_id=delivery_id,
+            repository=str(event["repository"]),
+            workflow_run_id=int(event["run_id"]),
+            conclusion=str(event["conclusion"]),
+        )
+    except Exception:
+        # The delivery ledger and mission queue remain the execution source of truth.
+        pass
+
+    return {
+        "accepted": True,
+        "ignored": False,
+        "duplicate": not created_delivery,
+        "mission_id": mission_id,
+        "status": str(job.get("status", delivery.get("status", "queued"))),
+        "repository": event["repository"],
+        "project_id": str(project["project_id"]),
+    }
+
+
+@app.get("/api/budget/policies")
+def list_budget_policies_route(
+    principal: Principal = Depends(require("read")),
+) -> dict[str, Any]:
+    from core.budget_policy import (
+        budget_policy_table_exists,
+        get_active_budget_policy,
+        list_budget_policies,
+    )
+
+    if not budget_policy_table_exists():
+        return {
+            "policies": [],
+            "effective": None,
+            "migration_required": True,
+        }
+    policies = list_budget_policies(principal.org_id) or []
+    effective = get_active_budget_policy(principal.org_id)
+    effective_payload = (
+        {
+            "daily_cap_inr": effective.daily_cap_inr,
+            "per_mission_cap_inr": effective.per_mission_cap_inr,
+            "worker_step_cap": effective.worker_step_cap,
+            "policy_count": effective.policy_count,
+        }
+        if effective is not None
+        else None
+    )
+    return {
+        "policies": policies,
+        "effective": effective_payload,
+        "migration_required": False,
+    }
+
+
+@app.post("/api/budget/policies", status_code=201)
+def create_budget_policy(
+    payload: BudgetPolicyRequest,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = BudgetPolicy(
+            org_id=principal.org_id,
+            name=payload.name.strip(),
+            daily_cap_inr=payload.daily_cap_inr,
+            per_mission_cap_inr=payload.per_mission_cap_inr,
+            worker_step_cap=payload.worker_step_cap,
+            is_active=payload.is_active,
+        )
+        session.add(policy)
+        session.commit()
+        session.refresh(policy)
+        result = {
+            "id": policy.id,
+            "name": policy.name,
+            "daily_cap_inr": float(policy.daily_cap_inr),
+            "per_mission_cap_inr": float(policy.per_mission_cap_inr),
+            "worker_step_cap": int(policy.worker_step_cap),
+            "is_active": bool(policy.is_active),
+            "created_at": policy.created_at.isoformat(),
+        }
+    except Exception as exc:
+        session.rollback()
+        from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+        if isinstance(exc, IntegrityError):
+            raise HTTPException(
+                status_code=409,
+                detail="budget policy conflicts with the durable organization schema",
+            ) from exc
+        if isinstance(exc, SQLAlchemyError):
+            raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+        raise
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_created",
+        policy_id=result["id"],
+        name=result["name"],
+        is_active=result["is_active"],
+    )
+    return {"policy": result}
+
+
+@app.put("/api/budget/policies/{policy_id}")
+def update_budget_policy(
+    policy_id: str,
+    payload: BudgetPolicyRequest,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = session.get(BudgetPolicy, policy_id)
+        if policy is None or policy.org_id != principal.org_id:
+            raise HTTPException(status_code=404, detail="budget policy not found")
+        policy.name = payload.name.strip()
+        policy.daily_cap_inr = payload.daily_cap_inr
+        policy.per_mission_cap_inr = payload.per_mission_cap_inr
+        policy.worker_step_cap = payload.worker_step_cap
+        policy.is_active = payload.is_active
+        session.commit()
+        result = {
+            "id": policy.id,
+            "name": policy.name,
+            "daily_cap_inr": float(policy.daily_cap_inr),
+            "per_mission_cap_inr": float(policy.per_mission_cap_inr),
+            "worker_step_cap": int(policy.worker_step_cap),
+            "is_active": bool(policy.is_active),
+            "created_at": policy.created_at.isoformat(),
+        }
+    except HTTPException:
+        session.rollback()
+        raise
+    except IntegrityError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="budget policy conflicts with the durable organization schema",
+        ) from exc
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_updated",
+        policy_id=result["id"],
+        name=result["name"],
+        is_active=result["is_active"],
+    )
+    return {"policy": result}
+
+
+@app.delete("/api/budget/policies/{policy_id}")
+def deactivate_budget_policy(
+    policy_id: str,
+    request: Request,
+    principal: Principal = Depends(require("settings_write")),
+) -> dict[str, Any]:
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from core.budget_policy import budget_policy_table_exists
+    from core.database import session_factory
+    from core.models import BudgetPolicy
+
+    if not budget_policy_table_exists():
+        raise HTTPException(
+            status_code=503,
+            detail="budget policy schema is not installed; apply Alembic migrations first",
+        )
+
+    session = session_factory()()
+    try:
+        policy = session.get(BudgetPolicy, policy_id)
+        if policy is None or policy.org_id != principal.org_id:
+            raise HTTPException(status_code=404, detail="budget policy not found")
+        policy.is_active = False
+        session.commit()
+        result = {"id": policy.id, "is_active": False}
+    except HTTPException:
+        session.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        session.rollback()
+        raise HTTPException(status_code=503, detail="budget policy storage unavailable") from exc
+    finally:
+        session.close()
+
+    _audit(
+        request,
+        principal,
+        "budget_policy_deactivated",
+        policy_id=result["id"],
+    )
+    return {"policy": result}
+
+
 @app.get("/api/budget")
 def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str, Any]:
+    from core.budget_policy import get_active_budget_policy
+
     tracker = shared_budget_tracker()
+    policy = get_active_budget_policy(principal.org_id)
+    org_spend = tracker.organization_spent_today(principal.org_id)
+    org_reserved = tracker.organization_reserved_today(principal.org_id)
+    org_cap = policy.daily_cap_inr if policy is not None else None
+    org_remaining = (
+        tracker.organization_remaining_today(principal.org_id, org_cap)
+        if org_cap is not None
+        else None
+    )
     mission_spend = 0.0
     mission_count = 0
     jobs = _queue.list(limit=10000, org_id=principal.org_id)
@@ -530,7 +918,7 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
             mission_id = snapshot.stem
             if mission_id in seen:
                 continue
-            existing = _queue.get(mission_id)
+            existing = _queue.get(mission_id, org_id=principal.org_id)
             if existing is not None and str(existing.get("org_id", LEGACY_ORG_ID)) != principal.org_id:
                 continue
             try:
@@ -544,12 +932,20 @@ def budget_summary(principal: Principal = Depends(require("read"))) -> dict[str,
                 if isinstance(entry, dict)
             )
     return {
-        "daily_spend_inr": tracker.spent_today(),
-        "daily_remaining_inr": tracker.remaining_today(),
-        "daily_cap_inr": tracker.cap_inr,
+        # Tenant-visible spend is scoped to the authenticated organization.
+        "daily_spend_inr": org_spend,
+        "daily_reserved_inr": org_reserved,
+        "daily_remaining_inr": org_remaining,
+        "daily_cap_inr": org_cap,
+        "per_mission_cap_inr": (
+            policy.per_mission_cap_inr if policy is not None else None
+        ),
+        "worker_step_cap": policy.worker_step_cap if policy is not None else None,
+        "active_policy_count": policy.policy_count if policy is not None else 0,
         "historical_mission_spend_inr": round(mission_spend, 6),
         "historical_mission_count": mission_count,
         "scope": principal.org_id,
+        "budget_scope": "organization",
     }
 
 
@@ -558,14 +954,9 @@ def audit_summary(principal: Principal = Depends(require("audit_read"))) -> dict
     from core.audit import shared_audit_log
 
     audit = shared_audit_log()
-    verification = audit.verify()
-    records = []
-    for record in audit.records(limit=500):
-        details = record.get("details", {})
-        org_id = details.get("org_id") if isinstance(details, dict) else None
-        if org_id == principal.org_id or (org_id is None and _legacy_visible(principal)):
-            records.append(record)
-    return {"verification": verification, "records": records[:100], "scope": principal.org_id}
+    verification = audit.verify(org_id=principal.org_id)
+    records = audit.records(limit=100, org_id=principal.org_id)
+    return {"verification": verification, "records": records, "scope": principal.org_id}
 
 
 @app.get("/api/memory/search")
@@ -935,11 +1326,9 @@ def compare_missions(
 # ---------------------------------------------------------------------------
 @app.get("/api/projects")
 def list_projects_api(principal: Principal = Depends(require("read"))) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    return {
-        "projects": SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db")).list_projects(org_id=principal.org_id)
-    }
+    return {"projects": get_project_registry().list_projects(org_id=principal.org_id)}
 
 
 @app.post("/api/projects")
@@ -948,14 +1337,17 @@ def upsert_project_api(
     request: Request,
     principal: Principal = Depends(require("project_write")),
 ) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    store = get_project_registry()
     try:
         store.upsert_project(
             payload.project_id,
             payload.name,
-            {"repository_scope": payload.repository_scope},
+            {
+                "repository_scope": payload.repository_scope,
+                "github_repository": payload.github_repository,
+            },
             org_id=principal.org_id,
         )
     except ValueError as exc:
@@ -970,9 +1362,9 @@ def delete_project_api(
     request: Request,
     principal: Principal = Depends(require("project_write")),
 ) -> dict[str, Any]:
-    from core.sqlite_memory import SQLiteMemory
+    from core.project_registry import get_project_registry
 
-    store = SQLiteMemory(os.getenv("OPSFORGE_DB", "opsforge.db"))
+    store = get_project_registry()
     if not store.delete_project(project_id, org_id=principal.org_id):
         raise HTTPException(status_code=409, detail="project not found, belongs to another organization, or is referenced by missions")
     _audit(request, principal, "project_deleted", project_id=project_id)

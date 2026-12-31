@@ -169,10 +169,10 @@ def main() -> int:
     args = parser.parse_args()
 
     registry = ProviderRegistry.create_default(include_sarvam=True)
-    provider = registry.get("sarvam")
-    if provider is None:
-        provider = registry.get("noop")
-    gateway = ProviderGatewayAdapter(provider)
+    gateway = ProviderGatewayAdapter(
+        registry.select_for_execution(),
+        budget_tracker=shared_budget_tracker(),
+    )
 
     if args.postgres_import:
         from core.postgres_migration import import_sqlite_snapshot

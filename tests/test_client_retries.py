@@ -7,7 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from core.budget import DailyBudgetExceededError, DailyBudgetTracker
 from core.client import SarvamGateway, is_retryable_error, mask_secrets
+from core.state import OpsState
 
 
 class _FakeHTTPError(Exception):
@@ -96,3 +98,80 @@ def test_mask_secrets_in_exception_strings() -> None:
     assert dummy_sk not in masked
     assert dummy_akia not in masked
     assert "[REDACTED_SECRET]" in masked
+
+
+def test_sarvam_gateway_reserves_before_provider_call(tmp_path) -> None:
+    fake_openai = MagicMock()
+    tracker = DailyBudgetTracker(cap_inr=0.00001, state_file=tmp_path / "budget.json")
+    gateway = SarvamGateway(
+        api_key="test-key",
+        openai_client=fake_openai,
+        sarvam_client=MagicMock(),
+        budget_tracker=tracker,
+    )
+
+    with pytest.raises(DailyBudgetExceededError):
+        gateway.chat_v2(
+            model="sarvam-105b",
+            messages=[{"role": "user", "content": "hello"}],
+            max_tokens=4096,
+            state=OpsState(org_id="org_client", mission_id="mission_client"),
+        )
+
+    assert fake_openai.chat.completions.create.call_count == 0
+    assert tracker.organization_reserved_today("org_client") == pytest.approx(0.0)
+    assert tracker.spent_today() == pytest.approx(0.0)
+
+
+def test_sarvam_gateway_settles_successful_call_to_organization(tmp_path) -> None:
+    fake_openai = MagicMock()
+    response = SimpleNamespace(
+        id="req_budget_1",
+        choices=[SimpleNamespace(message=SimpleNamespace(content="ok"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+    )
+    fake_openai.chat.completions.create.return_value = response
+    tracker = DailyBudgetTracker(cap_inr=10.0, state_file=tmp_path / "budget.json")
+    state = OpsState(org_id="org_client", mission_id="mission_client")
+    gateway = SarvamGateway(
+        api_key="test-key",
+        openai_client=fake_openai,
+        sarvam_client=MagicMock(),
+        budget_tracker=tracker,
+    )
+
+    assert gateway.chat_v2(
+        model="sarvam-105b",
+        messages=[{"role": "user", "content": "hello"}],
+        state=state,
+    ) is response
+
+    assert state.total_inr() > 0
+    assert tracker.organization_spent_today("org_client") == pytest.approx(state.total_inr())
+    assert tracker.organization_reserved_today("org_client") == pytest.approx(0.0)
+
+
+def test_sarvam_gateway_releases_reservation_on_definitive_failure(tmp_path) -> None:
+    fake_openai = MagicMock()
+    fake_openai.chat.completions.create.side_effect = _FakeHTTPError(
+        400,
+        code="bad_request",
+        message="invalid payload",
+    )
+    tracker = DailyBudgetTracker(cap_inr=10.0, state_file=tmp_path / "budget.json")
+    gateway = SarvamGateway(
+        api_key="test-key",
+        openai_client=fake_openai,
+        sarvam_client=MagicMock(),
+        budget_tracker=tracker,
+    )
+
+    with pytest.raises(_FakeHTTPError):
+        gateway.chat_v2(
+            model="sarvam-105b",
+            messages=[{"role": "user", "content": "hello"}],
+            state=OpsState(org_id="org_client", mission_id="mission_client"),
+        )
+
+    assert tracker.reserved_today() == pytest.approx(0.0)
+    assert tracker.spent_today() == pytest.approx(0.0)

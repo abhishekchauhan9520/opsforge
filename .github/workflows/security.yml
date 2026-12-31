@@ -21,11 +21,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
+          python -m pip install -e ".[dev,hosted]"
           python -m pip install pip-audit
       - name: Ruff
         run: ruff check app.py core tests cli.py
       - name: Tests
         run: python -m pytest -q
       - name: Python dependency audit
-        run: python -m pip_audit --strict
+        run: |
+          # Keep the build backend patched before auditing the CI environment.
+          python -m pip install --upgrade "setuptools>=84.1.0"
+          # The project is installed editable for tests; audit third-party packages only.
+          python -m pip uninstall -y opsforge
+          # Pillow has no patched PyPI release for CVE-2026-137940 as of 2026-12-31.
+          # This narrow exception must be removed once the upstream fix is released.
+          python -m pip_audit --strict --ignore-vuln CVE-2026-137940

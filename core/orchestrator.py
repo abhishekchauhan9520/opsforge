@@ -312,6 +312,9 @@ def iter_mission(
     ``on_event`` is invoked for every emitted event so callers (e.g. the worker)
     can mirror TraceEvents into the durable mission event store.
     """
+    from core.budget_policy import apply_budget_policy_to_state
+
+    apply_budget_policy_to_state(state)
     jsonl_path = Path(runs_dir) / f"{state.mission_id}.jsonl" if write_jsonl else None
 
     def _emit(event: TraceEvent) -> None:
@@ -342,6 +345,25 @@ def iter_mission(
 
     if state.cancelled:
         state.lifecycle_state = "CANCELLED"
+        return state
+
+    if state.max_steps <= 0:
+        state.lifecycle_state = "BUDGET_EXHAUSTED"
+        state.done = True
+        state.halt_reason = "organization worker-step policy disables worker execution"
+        policy_event = TraceEvent(
+            step=len(state.trace) + 1,
+            agent="supervisor",
+            action="worker_step_policy_halt",
+            status="halted",
+            note=state.halt_reason,
+        )
+        state.trace.append(policy_event)
+        if jsonl_path is not None:
+            _append_jsonl(jsonl_path, policy_event)
+        persist_mission(state, runs_dir)
+        _emit(policy_event)
+        yield policy_event
         return state
 
     if state.lifecycle_state == "CREATED":
@@ -414,6 +436,27 @@ def iter_mission(
             else:
                 state.lifecycle_state = "FAILED"
                 state.halt_reason = "mission finished without a runbook (no verifiable deliverable)"
+            break
+
+        if state.worker_steps >= state.max_steps:
+            state.done = True
+            state.lifecycle_state = "BUDGET_EXHAUSTED"
+            state.halt_reason = (
+                f"organization worker-step cap reached ({state.worker_steps}/{state.max_steps})"
+            )
+            cap_event = TraceEvent(
+                step=len(state.trace) + 1,
+                agent="supervisor",
+                action="worker_step_cap_reached",
+                status="halted",
+                note=state.halt_reason,
+            )
+            state.trace.append(cap_event)
+            if jsonl_path is not None:
+                _append_jsonl(jsonl_path, cap_event)
+            persist_mission(state, runs_dir)
+            _emit(cap_event)
+            yield cap_event
             break
 
         worker_fn = WORKER_DISPATCH.get(next_agent)
@@ -511,7 +554,7 @@ def run_mission(
     runs_dir: Path | str = "runs",
 ) -> OpsState:
     """Run a full OpsForge mission to completion, optionally streaming each TraceEvent."""
-    for event in iter_mission(
+    for _event in iter_mission(
         state,
         gateway,
         write_jsonl=write_jsonl,

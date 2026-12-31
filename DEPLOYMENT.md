@@ -7,6 +7,8 @@
 - Runtime dependencies verified importable: `python-dotenv`, `pyyaml`, `streamlit`
   (with `numpy`, `pandas`, `pyarrow<27`, `pillow`, `websockets` as working transitive deps)
 - Run `python verify_environment.py` any time to re-verify wheel/interpreter compatibility
+- CI installs `.[dev,hosted]` to verify the full optional SDK import set, including `jiter`.
+  The hosted extra installs SDKs only; it does not enable hosted inference or require an API key.
 
 > **Note:** If `pip check` reports packages "not supported on this platform", or imports fail
 > with `No module named 'numpy._core._multiarray_umath'`-style errors, the venv has wheels
@@ -53,21 +55,41 @@ outside a local single-user environment.
 
 The stack remains SQLite-first. PostgreSQL is enabled only through explicit environment overrides and secrets.
 
-## PostgreSQL migration
+## PostgreSQL identity and durable schema
+
+Install the PostgreSQL extra (psycopg v3), configure a secret DSN, and apply
+Alembic migrations before starting API or worker processes:
 
 ```powershell
-python cli.py --migration-export migration-export.json
-python cli.py --migration-verify migration-export.json
+python -m pip install -e ".[postgresql]"
 $env:OPSFORGE_DB_BACKEND="postgresql"
-$env:OPSFORGE_DATABASE_URL="postgresql+psycopg://..."
-python cli.py --postgres-import migration-export.json
+$env:OPSFORGE_DATABASE_URL="postgresql+psycopg://<user>:<password>@<host>:5432/<database>"
+alembic upgrade head
 ```
 
-The import is transactional; failure rolls back all inserted rows. PostgreSQL credentials must not be written to logs or manifests.
+The API's existing `IdentityStore()` entry point selects
+`PostgresIdentityStore` automatically when PostgreSQL is configured. Auth
+organizations, users, memberships, and hashed sessions live in PostgreSQL;
+identity mutations mirror the same IDs into durable `organizations`, `users`,
+and `organization_members` rows in the same SQLAlchemy transaction. The
+PostgreSQL adapter refuses to start until revision `91f4c2a81d77` has created
+the authentication tables.
+
+This is not yet a full PostgreSQL deployment profile: local project registry,
+mission queue, incident-memory and GitHub webhook delivery remain SQLite
+backed. The GitHub Actions webhook therefore returns HTTP 503 when PostgreSQL
+is selected. Those stores must receive PostgreSQL-native adapters before
+enabling the full workflow intake path on PostgreSQL.
+
+The SQLite snapshot export/import command remains an explicit data migration
+utility, not a live cross-database synchronization service. PostgreSQL
+credentials must not be written to logs, manifests, browser variables, or
+committed configuration.
 
 ## Backup
 
 - Back up `runs/`, `opsforge.db`, and provider configuration separately.
+- Preserve `runs/_daily_budget.sqlite3` with `runs/_daily_budget.json`; SQLite is now the authoritative spend and reservation ledger.
 - Preserve `memory_index.json` until SQLite migration verification succeeds.
 - Restore mission JSON and SQLite database before restarting workers.
 

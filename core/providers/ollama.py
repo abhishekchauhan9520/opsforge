@@ -23,7 +23,12 @@ class OllamaProvider:
         self.base_url = (base_url or os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")).rstrip("/")
         if not (self.base_url.startswith("http://") or self.base_url.startswith("https://")):
             raise ValueError("OLLAMA_BASE_URL must use http:// or https://")
-        self.model = (model or os.getenv("OLLAMA_MODEL", "qwen3:14b")).strip()
+        self.model = (model or os.getenv("OLLAMA_MODEL", "")).strip()
+        if not self.model:
+            raise ValueError(
+                "OLLAMA_MODEL must name an installed local model; "
+                "OpsForge does not assume a default model."
+            )
         self.embedding_model = (
             embedding_model or os.getenv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text")
         ).strip()

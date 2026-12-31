@@ -1,11 +1,14 @@
-"""SQLite-backed project and incident memory for local OpsForge deployments."""
+"""SQLite-backed local project/incident memory, isolated from ORM tables."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
+
+_GITHUB_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class SQLiteMemory:
@@ -23,13 +26,55 @@ class SQLiteMemory:
         connection.execute("PRAGMA busy_timeout=30000")
         return connection
 
+    @staticmethod
+    def _table_columns(db: sqlite3.Connection, table_name: str) -> set[str]:
+        return {
+            str(row[1])
+            for row in db.execute(f"PRAGMA table_info({table_name})").fetchall()
+        }
+
+    @classmethod
+    def _rename_legacy_memory_tables(cls, db: sqlite3.Connection) -> None:
+        """Move the old local-memory schema out of Alembic's ORM table names."""
+        legacy_tables = (
+            ("projects", "memory_projects", {"project_id", "metadata_json"}),
+            ("missions", "memory_missions", {"mission_id", "state_json"}),
+            ("incidents", "memory_incidents", {"incident_id", "fix_commands_json"}),
+            (
+                "github_webhook_deliveries",
+                "memory_github_webhook_deliveries",
+                {"delivery_id", "repository", "org_id", "project_id", "mission_id", "status", "created_utc"},
+            ),
+        )
+        for old_name, new_name, required_columns in legacy_tables:
+            columns = cls._table_columns(db, old_name)
+            if not columns or not required_columns.issubset(columns):
+                continue
+            new_columns = cls._table_columns(db, new_name)
+            if new_columns:
+                if old_name == "github_webhook_deliveries":
+                    # The durable ORM delivery table has tenant foreign keys;
+                    # the legacy memory ledger deliberately does not. Keep
+                    # both when the durable table is already installed.
+                    foreign_keys = db.execute(
+                        "PRAGMA foreign_key_list(github_webhook_deliveries)"
+                    ).fetchall()
+                    if foreign_keys:
+                        continue
+                raise RuntimeError(
+                    f"Both legacy {old_name} and namespaced {new_name} tables exist; "
+                    "back up the database and reconcile them before starting OpsForge."
+                )
+            db.execute(f"ALTER TABLE {old_name} RENAME TO {new_name}")
+
     def _initialize(self) -> None:
         with self._connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
+            self._rename_legacy_memory_tables(db)
             db.execute("PRAGMA foreign_keys=ON")
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS projects (
+                CREATE TABLE IF NOT EXISTS memory_projects (
                     project_id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -39,20 +84,20 @@ class SQLiteMemory:
             )
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS missions (
+                CREATE TABLE IF NOT EXISTS memory_missions (
                     mission_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
                     objective TEXT NOT NULL,
                     lifecycle_state TEXT NOT NULL,
                     state_json TEXT NOT NULL,
                     created_utc TEXT NOT NULL,
-                    FOREIGN KEY(project_id) REFERENCES projects(project_id)
+                    FOREIGN KEY(project_id) REFERENCES memory_projects(project_id)
                 )
                 """
             )
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS incidents (
+                CREATE TABLE IF NOT EXISTS memory_incidents (
                     incident_id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
                     mission_id TEXT NOT NULL,
@@ -65,18 +110,160 @@ class SQLiteMemory:
                     embedding_dimension INTEGER NOT NULL DEFAULT 0,
                     embedding_json TEXT NOT NULL DEFAULT '[]',
                     redacted INTEGER NOT NULL DEFAULT 1,
-                    FOREIGN KEY(project_id) REFERENCES projects(project_id),
-                    FOREIGN KEY(mission_id) REFERENCES missions(mission_id)
+                    FOREIGN KEY(project_id) REFERENCES memory_projects(project_id),
+                    FOREIGN KEY(mission_id) REFERENCES memory_missions(mission_id)
                 )
                 """
             )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_incidents_project ON incidents(project_id)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_memory_incidents_project ON memory_incidents(project_id)")
             project_columns = {
-                row[1] for row in db.execute("PRAGMA table_info(projects)").fetchall()
+                row[1] for row in db.execute("PRAGMA table_info(memory_projects)").fetchall()
             }
             if "org_id" not in project_columns:
-                db.execute("ALTER TABLE projects ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'")
-            db.execute("CREATE INDEX IF NOT EXISTS idx_projects_org ON projects(org_id, created_utc)")
+                db.execute("ALTER TABLE memory_projects ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default'")
+            if "github_repository" not in project_columns:
+                db.execute("ALTER TABLE memory_projects ADD COLUMN github_repository TEXT")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_memory_projects_org "
+                "ON memory_projects(org_id, created_utc)"
+            )
+            db.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_projects_github_repository
+                ON memory_projects(github_repository)
+                WHERE github_repository IS NOT NULL
+                """
+            )
+            db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS memory_github_webhook_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    repository TEXT NOT NULL,
+                    org_id TEXT NOT NULL,
+                    project_id TEXT NOT NULL,
+                    mission_id TEXT NOT NULL,
+                    event_fingerprint TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'queued',
+                    created_utc TEXT NOT NULL
+                )
+                """
+            )
+            delivery_columns = {
+                row[1]
+                for row in db.execute(
+                    "PRAGMA table_info(memory_github_webhook_deliveries)"
+                ).fetchall()
+            }
+            if "event_fingerprint" not in delivery_columns:
+                db.execute(
+                    "ALTER TABLE memory_github_webhook_deliveries "
+                    "ADD COLUMN event_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_github_deliveries_project "
+                "ON memory_github_webhook_deliveries(org_id, project_id, created_utc)"
+            )
+            durable_project_columns = self._table_columns(db, "projects")
+            durable_project_required = {
+                "id",
+                "org_id",
+                "name",
+                "repository_scope",
+                "created_at",
+                "updated_at",
+            }
+            if durable_project_required.issubset(durable_project_columns):
+                from core.state import utc_now_iso
+
+                for row in db.execute(
+                    """
+                    SELECT project_id, name, metadata_json, org_id
+                    FROM memory_projects
+                    """
+                ).fetchall():
+                    try:
+                        metadata = json.loads(row["metadata_json"])
+                    except json.JSONDecodeError:
+                        metadata = {}
+                    self._sync_durable_project(
+                        db,
+                        project_id=str(row["project_id"]),
+                        name=str(row["name"]),
+                        metadata=metadata if isinstance(metadata, dict) else {},
+                        org_id=str(row["org_id"]),
+                        now=utc_now_iso(),
+                    )
+
+    @staticmethod
+    def normalize_github_repository(repository: str | None) -> str | None:
+        """Normalize an explicitly configured GitHub repository to owner/repo."""
+        value = (repository or "").strip()
+        if not value:
+            return None
+        value = value.removeprefix("https://github.com/").removesuffix(".git").strip("/")
+        if not _GITHUB_REPOSITORY_RE.fullmatch(value):
+            raise ValueError("github_repository must be a GitHub owner/repository or HTTPS repository URL")
+        owner, name = value.split("/", 1)
+        return f"{owner.lower()}/{name.lower()}"
+
+    @staticmethod
+    def _sync_durable_project(
+        db: sqlite3.Connection,
+        *,
+        project_id: str,
+        name: str,
+        metadata: dict[str, Any],
+        org_id: str,
+        now: str,
+    ) -> None:
+        """Mirror a local project into ORM projects when Alembic has installed it."""
+        columns = SQLiteMemory._table_columns(db, "projects")
+        required = {"id", "org_id", "name", "repository_scope", "created_at", "updated_at"}
+        if not required.issubset(columns) or len(project_id) > 64:
+            return
+        organization_columns = SQLiteMemory._table_columns(db, "organizations")
+        if "id" not in organization_columns:
+            return
+        organization = db.execute(
+            "SELECT 1 FROM organizations WHERE id=?",
+            (org_id,),
+        ).fetchone()
+        if organization is None:
+            return
+
+        existing = db.execute(
+            "SELECT org_id FROM projects WHERE id=?",
+            (project_id,),
+        ).fetchone()
+        if existing is not None and str(existing["org_id"]) != org_id:
+            raise ValueError("durable project_id is already in use by another organization")
+
+        repository_scope = metadata.get("repository_scope", ".")
+        scope_payload = (
+            repository_scope
+            if isinstance(repository_scope, dict)
+            else {"scope": str(repository_scope)}
+        )
+        db.execute(
+            """
+            INSERT INTO projects(
+                id, org_id, name, repository_scope, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name=excluded.name,
+                repository_scope=excluded.repository_scope,
+                updated_at=excluded.updated_at
+            WHERE projects.org_id=excluded.org_id
+            """,
+            (
+                project_id,
+                org_id,
+                name,
+                json.dumps(scope_payload, ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
 
     def upsert_project(
         self,
@@ -88,38 +275,86 @@ class SQLiteMemory:
     ) -> None:
         from core.state import utc_now_iso
 
+        if not project_id or len(project_id) > 64:
+            raise ValueError("project_id must contain between 1 and 64 characters")
+        clean_metadata = dict(metadata or {})
+        github_repository = self.normalize_github_repository(
+            str(clean_metadata.get("github_repository", "") or "")
+        )
+        if github_repository:
+            clean_metadata["github_repository"] = github_repository
+        else:
+            clean_metadata.pop("github_repository", None)
+
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT org_id FROM projects WHERE project_id=?", (project_id,)
+                "SELECT org_id, github_repository FROM memory_projects WHERE project_id=?",
+                (project_id,),
             ).fetchone()
             if existing is not None and str(existing["org_id"]) != org_id:
                 db.rollback()
                 raise ValueError("project_id is already in use")
-            if existing is None:
-                db.execute(
-                    """
-                    INSERT INTO projects(project_id, name, metadata_json, created_utc, org_id)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (project_id, name, json.dumps(metadata or {}, ensure_ascii=False), utc_now_iso(), org_id),
+            if existing is not None and github_repository is None:
+                github_repository = str(existing["github_repository"] or "") or None
+                if github_repository:
+                    clean_metadata["github_repository"] = github_repository
+            try:
+                if existing is None:
+                    db.execute(
+                        """
+                        INSERT INTO memory_projects(
+                            project_id, name, metadata_json, created_utc, org_id, github_repository
+                        ) VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            project_id,
+                            name,
+                            json.dumps(clean_metadata, ensure_ascii=False),
+                            utc_now_iso(),
+                            org_id,
+                            github_repository,
+                        ),
+                    )
+                else:
+                    db.execute(
+                        """
+                        UPDATE memory_projects
+                        SET name=?, metadata_json=?, github_repository=?
+                        WHERE project_id=? AND org_id=?
+                        """,
+                        (
+                            name,
+                            json.dumps(clean_metadata, ensure_ascii=False),
+                            github_repository,
+                            project_id,
+                            org_id,
+                        ),
+                    )
+                self._sync_durable_project(
+                    db,
+                    project_id=project_id,
+                    name=name,
+                    metadata=clean_metadata,
+                    org_id=org_id,
+                    now=utc_now_iso(),
                 )
-            else:
-                db.execute(
-                    "UPDATE projects SET name=?, metadata_json=? WHERE project_id=? AND org_id=?",
-                    (name, json.dumps(metadata or {}, ensure_ascii=False), project_id, org_id),
-                )
-            db.commit()
+                db.commit()
+            except sqlite3.IntegrityError as exc:
+                db.rollback()
+                raise ValueError(
+                    "GitHub repository is already connected to another OpsForge project"
+                ) from exc
 
     def list_projects(self, *, org_id: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as db:
             if org_id is None:
                 rows = db.execute(
-                    "SELECT project_id, name, metadata_json, created_utc FROM projects ORDER BY created_utc DESC"
+                    "SELECT project_id, name, metadata_json, created_utc FROM memory_projects ORDER BY created_utc DESC"
                 ).fetchall()
             else:
                 rows = db.execute(
-                    "SELECT project_id, name, metadata_json, created_utc FROM projects WHERE org_id=? ORDER BY created_utc DESC",
+                    "SELECT project_id, name, metadata_json, created_utc FROM memory_projects WHERE org_id=? ORDER BY created_utc DESC",
                     (org_id,),
                 ).fetchall()
         projects: list[dict[str, Any]] = []
@@ -136,28 +371,173 @@ class SQLiteMemory:
             })
         return projects
 
-    def delete_project(self, project_id: str, *, org_id: str | None = None) -> bool:
-        """Delete a project only if no mission or incident rows reference it."""
+    def find_project_by_github_repository(
+        self,
+        repository: str,
+    ) -> dict[str, Any] | None:
+        """Find the one tenant/project bound to a canonical GitHub owner/repo."""
+        normalized = self.normalize_github_repository(repository)
+        if normalized is None:
+            return None
         with self._connect() as db:
+            row = db.execute(
+                """
+                SELECT project_id, name, metadata_json, created_utc, org_id
+                FROM memory_projects WHERE github_repository=?
+                """,
+                (normalized,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            metadata = json.loads(row["metadata_json"])
+        except json.JSONDecodeError:
+            metadata = {}
+        return {
+            "project_id": str(row["project_id"]),
+            "name": str(row["name"]),
+            "metadata": metadata if isinstance(metadata, dict) else {},
+            "created_utc": str(row["created_utc"]),
+            "org_id": str(row["org_id"]),
+            "github_repository": normalized,
+        }
+
+    def register_github_delivery(
+        self,
+        *,
+        delivery_id: str,
+        repository: str,
+        org_id: str,
+        project_id: str,
+        mission_id: str,
+        event_fingerprint: str = "",
+    ) -> tuple[bool, dict[str, Any]]:
+        """Record a signed webhook delivery once and reject key/content collisions."""
+        delivery = (delivery_id or "").strip()
+        if not delivery or len(delivery) > 128:
+            raise ValueError("GitHub delivery identifier is missing or invalid")
+        normalized = self.normalize_github_repository(repository)
+        if normalized is None:
+            raise ValueError("GitHub repository is missing or invalid")
+
+        from core.state import utc_now_iso
+
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM memory_github_webhook_deliveries WHERE delivery_id=?",
+                (delivery,),
+            ).fetchone()
+            if existing is not None:
+                record = dict(existing)
+                expected = (
+                    normalized,
+                    org_id,
+                    project_id,
+                    mission_id,
+                    event_fingerprint,
+                )
+                actual = (
+                    str(record["repository"]),
+                    str(record["org_id"]),
+                    str(record["project_id"]),
+                    str(record["mission_id"]),
+                    str(record["event_fingerprint"]),
+                )
+                if actual != expected:
+                    db.rollback()
+                    raise ValueError("GitHub delivery identifier was reused with different event data")
+                db.commit()
+                return False, record
+
+            db.execute(
+                """
+                INSERT INTO memory_github_webhook_deliveries(
+                    delivery_id, repository, org_id, project_id, mission_id,
+                    event_fingerprint, status, created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
+                """,
+                (
+                    delivery,
+                    normalized,
+                    org_id,
+                    project_id,
+                    mission_id,
+                    event_fingerprint,
+                    utc_now_iso(),
+                ),
+            )
+            row = db.execute(
+                "SELECT * FROM memory_github_webhook_deliveries WHERE delivery_id=?",
+                (delivery,),
+            ).fetchone()
+            db.commit()
+            return True, dict(row) if row is not None else {}
+
+    def delete_project(self, project_id: str, *, org_id: str | None = None) -> bool:
+        """Delete unreferenced memory and durable project rows without crossing tenants."""
+        with self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
             if org_id is None:
                 exists = db.execute(
-                    "SELECT 1 FROM projects WHERE project_id=?", (project_id,)
+                    "SELECT 1 FROM memory_projects WHERE project_id=?",
+                    (project_id,),
                 ).fetchone()
             else:
                 exists = db.execute(
-                    "SELECT 1 FROM projects WHERE project_id=? AND org_id=?", (project_id, org_id)
+                    "SELECT 1 FROM memory_projects WHERE project_id=? AND org_id=?",
+                    (project_id, org_id),
                 ).fetchone()
             if exists is None:
+                db.rollback()
                 return False
+
             mission_count = db.execute(
-                "SELECT COUNT(*) FROM missions WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_missions WHERE project_id=?",
+                (project_id,),
             ).fetchone()[0]
             incident_count = db.execute(
-                "SELECT COUNT(*) FROM incidents WHERE project_id=?", (project_id,)
+                "SELECT COUNT(*) FROM memory_incidents WHERE project_id=?",
+                (project_id,),
             ).fetchone()[0]
-            if mission_count or incident_count:
+            delivery_count = db.execute(
+                "SELECT COUNT(*) FROM memory_github_webhook_deliveries WHERE project_id=?",
+                (project_id,),
+            ).fetchone()[0]
+            if mission_count or incident_count or delivery_count:
+                db.rollback()
                 return False
-            cursor = db.execute("DELETE FROM projects WHERE project_id=?", (project_id,))
+
+            durable_project_columns = self._table_columns(db, "projects")
+            durable_mission_columns = self._table_columns(db, "missions")
+            if {"id", "org_id"} <= durable_project_columns:
+                if "project_id" in durable_mission_columns:
+                    if org_id is None:
+                        durable_count = db.execute(
+                            "SELECT COUNT(*) FROM missions WHERE project_id=?",
+                            (project_id,),
+                        ).fetchone()[0]
+                    else:
+                        durable_count = db.execute(
+                            "SELECT COUNT(*) FROM missions WHERE project_id=? AND org_id=?",
+                            (project_id, org_id),
+                        ).fetchone()[0]
+                    if durable_count:
+                        db.rollback()
+                        return False
+                if org_id is None:
+                    db.execute("DELETE FROM projects WHERE id=?", (project_id,))
+                else:
+                    db.execute(
+                        "DELETE FROM projects WHERE id=? AND org_id=?",
+                        (project_id, org_id),
+                    )
+
+            cursor = db.execute(
+                "DELETE FROM memory_projects WHERE project_id=?",
+                (project_id,),
+            )
+            db.commit()
             return cursor.rowcount == 1
 
     def save_mission(self, project_id: str, mission_id: str, objective: str, lifecycle_state: str, state: dict[str, Any]) -> None:
@@ -165,12 +545,12 @@ class SQLiteMemory:
 
         with self._connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', ?)",
+                "INSERT OR IGNORE INTO memory_projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', ?)",
                 (project_id, project_id, utc_now_iso()),
             )
             db.execute(
                 """
-                INSERT INTO missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc)
+                INSERT INTO memory_missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(mission_id) DO UPDATE SET
                     project_id=excluded.project_id,
@@ -205,7 +585,7 @@ class SQLiteMemory:
                 SELECT incident_id, mission_id, summary, root_cause,
                        affected_resource, fix_commands_json, provider_model,
                        embedding_model, embedding_dimension, embedding_json
-                FROM incidents
+                FROM memory_incidents
                 WHERE {where}
                 ORDER BY incident_id DESC
                 LIMIT ?
@@ -246,16 +626,16 @@ class SQLiteMemory:
         clean_summary = summary or f"{affected_resource}: {root_cause}"
         with self._connect() as db:
             db.execute(
-                "INSERT OR IGNORE INTO projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', datetime('now'))",
+                "INSERT OR IGNORE INTO memory_projects(project_id, name, metadata_json, created_utc) VALUES (?, ?, '{}', datetime('now'))",
                 (project_id, project_id),
             )
             db.execute(
-                "INSERT OR IGNORE INTO missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc) VALUES (?, ?, '', 'UNKNOWN', '{}', datetime('now'))",
+                "INSERT OR IGNORE INTO memory_missions(mission_id, project_id, objective, lifecycle_state, state_json, created_utc) VALUES (?, ?, '', 'UNKNOWN', '{}', datetime('now'))",
                 (mission_id, project_id),
             )
             db.execute(
                 """
-                INSERT INTO incidents(
+                INSERT INTO memory_incidents(
                     incident_id, project_id, mission_id, summary, root_cause,
                     affected_resource, fix_commands_json, provider_model,
                     embedding_model, embedding_dimension, embedding_json, redacted

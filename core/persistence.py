@@ -10,6 +10,18 @@ from typing import Literal
 BackendName = Literal["sqlite", "postgresql"]
 
 
+def normalize_postgresql_dsn(dsn: str) -> str:
+    """Use the installed psycopg v3 driver for plain PostgreSQL URLs."""
+    value = (dsn or "").strip()
+    if value.startswith("postgres://"):
+        return "postgresql+psycopg://" + value.removeprefix("postgres://")
+    if value.startswith("postgresql://"):
+        return "postgresql+psycopg://" + value.removeprefix("postgresql://")
+    if value.startswith("postgresql+psycopg2://"):
+        return "postgresql+psycopg://" + value.removeprefix("postgresql+psycopg2://")
+    return value
+
+
 @dataclass(frozen=True)
 class PersistenceProfile:
     backend: BackendName

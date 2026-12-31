@@ -10,10 +10,11 @@ from __future__ import annotations
 import os
 from logging.config import fileConfig
 
-from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from alembic import context
 from core.database import Base
+from core.persistence import normalize_postgresql_dsn
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -32,9 +33,27 @@ def _resolve_url() -> str:
         dsn = os.getenv("OPSFORGE_DATABASE_URL", "").strip()
         if not dsn:
             raise RuntimeError("OPSFORGE_DATABASE_URL is required for postgresql backend")
-        return dsn
+        return normalize_postgresql_dsn(dsn)
     location = os.getenv("OPSFORGE_DB", "opsforge.db").strip() or "opsforge.db"
     return f"sqlite:///{location}"
+
+
+def _prepare_sqlite_identity_schema() -> None:
+    """Move legacy authentication tables before Alembic creates durable tables."""
+    backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+    if backend == "postgresql":
+        return
+    if backend != "sqlite":
+        raise ValueError("OPSFORGE_DB_BACKEND must be sqlite or postgresql")
+
+    from core.identity import IdentityStore
+    from core.sqlite_memory import SQLiteMemory
+
+    db_path = os.getenv("OPSFORGE_DB", "opsforge.db").strip() or "opsforge.db"
+    IdentityStore(db_path)
+    # SQLiteMemory renames its legacy projects/missions/incidents tables to
+    # memory_* before Alembic creates the ORM tables with those original names.
+    SQLiteMemory(db_path)
 
 
 def _include_object(object, name, type_, reflected, compare_to):
@@ -61,6 +80,7 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
+    _prepare_sqlite_identity_schema()
     configuration = config.get_section(config.config_ini_section, {})
     configuration["sqlalchemy.url"] = _resolve_url()
     connectable = engine_from_config(

@@ -306,3 +306,72 @@ def test_typed_mission_event_from_trace() -> None:
     assert event.payload["agent"] == "supervisor"
     assert state_event.event_type == "mission_state"
     assert state_event.payload["lifecycle_state"] == "RUNNING"
+
+
+def test_budget_policy_api_crud_and_tenant_scoped_usage(tmp_path, monkeypatch) -> None:
+    from core.database import Base, dispose, engine
+
+    database_path = tmp_path / "budget-policy-api.db"
+    monkeypatch.setenv("OPSFORGE_DB_BACKEND", "sqlite")
+    monkeypatch.setenv("OPSFORGE_DB", str(database_path))
+    monkeypatch.delenv("OPSFORGE_ACCESS_CODE", raising=False)
+    dispose()
+    Base.metadata.create_all(engine())
+
+    import api
+
+    api._queue = MissionQueue(database_path)
+    client = TestClient(api.app)
+
+    missing = client.get("/api/budget/policies")
+    assert missing.status_code == 200
+    assert missing.json()["migration_required"] is False
+    assert missing.json()["policies"] == []
+
+    created = client.post(
+        "/api/budget/policies",
+        json={
+            "name": "default guardrails",
+            "daily_cap_inr": 3.0,
+            "per_mission_cap_inr": 1.25,
+            "worker_step_cap": 4,
+            "is_active": True,
+        },
+    )
+    assert created.status_code == 201
+    policy_id = created.json()["policy"]["id"]
+
+    listing = client.get("/api/budget/policies")
+    assert listing.status_code == 200
+    assert listing.json()["effective"] == {
+        "daily_cap_inr": 3.0,
+        "per_mission_cap_inr": 1.25,
+        "worker_step_cap": 4,
+        "policy_count": 1,
+    }
+
+    budget = client.get("/api/budget")
+    assert budget.status_code == 200
+    assert budget.json()["budget_scope"] == "organization"
+    assert budget.json()["daily_cap_inr"] == 3.0
+    assert budget.json()["per_mission_cap_inr"] == 1.25
+
+    updated = client.put(
+        f"/api/budget/policies/{policy_id}",
+        json={
+            "name": "restricted guardrails",
+            "daily_cap_inr": 2.0,
+            "per_mission_cap_inr": 0.75,
+            "worker_step_cap": 2,
+            "is_active": True,
+        },
+    )
+    assert updated.status_code == 200
+    assert updated.json()["policy"]["daily_cap_inr"] == 2.0
+
+    deactivated = client.delete(f"/api/budget/policies/{policy_id}")
+    assert deactivated.status_code == 200
+    assert deactivated.json()["policy"]["is_active"] is False
+    assert client.get("/api/budget/policies").json()["effective"] is None
+
+    dispose()

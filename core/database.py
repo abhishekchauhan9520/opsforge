@@ -13,7 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
-from core.persistence import persistence_profile
+from core.persistence import normalize_postgresql_dsn, persistence_profile
 
 Base = declarative_base()
 
@@ -24,7 +24,7 @@ def _database_url() -> str:
         dsn = os.getenv("OPSFORGE_DATABASE_URL", "").strip()
         if not dsn:
             raise RuntimeError("OPSFORGE_DATABASE_URL is required for postgresql backend")
-        return dsn
+        return normalize_postgresql_dsn(dsn)
     return f"sqlite:///{profile.location}"
 
 

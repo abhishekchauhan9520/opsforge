@@ -82,6 +82,61 @@ class OrganizationMember(Base):
     )
 
 
+class AuthOrganization(Base):
+    """PostgreSQL-compatible authentication organization identity."""
+
+    __tablename__ = "auth_organizations"
+
+    org_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthUser(Base):
+    """Credential-bearing identity record; session secrets are never stored here."""
+
+    __tablename__ = "auth_users"
+
+    user_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthMembership(Base):
+    """Authentication role mapping; this remains the authorization source of truth."""
+
+    __tablename__ = "auth_memberships"
+
+    org_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_organizations.org_id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_users.user_id", ondelete="CASCADE"), primary_key=True
+    )
+    role: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+
+class AuthSession(Base):
+    """Hashed opaque session token with explicit expiry and revocation state."""
+
+    __tablename__ = "auth_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_users.user_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    org_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("auth_organizations.org_id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    expires_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+
+
 class Project(Base):
     __tablename__ = "projects"
 
@@ -91,12 +146,39 @@ class Project(Base):
     )
     name: Mapped[str] = mapped_column(String(200), nullable=False)
     repository_scope: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    github_repository: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
     )
 
-    __table_args__ = (Index("ix_projects_org_created", "org_id", "created_at"),)
+    __table_args__ = (
+        Index("ix_projects_org_created", "org_id", "created_at"),
+        Index("uq_projects_github_repository", "github_repository", unique=True),
+    )
+
+
+class GitHubWebhookDelivery(Base):
+    """Persistent cross-process idempotency record for signed GitHub webhook deliveries."""
+
+    __tablename__ = "github_webhook_deliveries"
+
+    delivery_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    repository: Mapped[str] = mapped_column(String(255), nullable=False)
+    org_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("organizations.id", ondelete="CASCADE"), nullable=False
+    )
+    project_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False
+    )
+    mission_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    event_fingerprint: Mapped[str] = mapped_column(String(64), default="", nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    created_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    __table_args__ = (
+        Index("ix_github_deliveries_org_project", "org_id", "project_id", "created_utc"),
+    )
 
 
 class Mission(Base):
@@ -118,6 +200,8 @@ class Mission(Base):
     autonomy_level: Mapped[str] = mapped_column(String(16), default="L2", nullable=False)
     lifecycle_state: Mapped[str] = mapped_column(String(32), default="CREATED", nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="queued", nullable=False)
+    payload_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True, default=dict)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True, default="")
     spend_inr: Mapped[float] = mapped_column(default=0.0, nullable=False)
     worker_steps: Mapped[int] = mapped_column(default=0, nullable=False)
     cancelled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -330,6 +414,7 @@ class AuditEventModel(Base):
     __table_args__ = (
         Index("ix_audit_events_org_created", "org_id", "timestamp"),
         Index("ix_audit_events_request", "request_id"),
+        Index("uq_audit_events_org_sequence", "org_id", "sequence", unique=True),
     )
 
 

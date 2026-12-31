@@ -225,17 +225,62 @@ class SarvamGateway:
         with self._lock:
             return list(self._ledger)
 
-    def _record_entry(self, state: OpsState | None, entry: LedgerEntry) -> None:
+    def _reserve_budget(
+        self,
+        amount_inr: float,
+        state: OpsState | None,
+    ) -> str | None:
+        """Reserve a known/conservative hosted cost before a legacy gateway call."""
+        if self._budget is None or amount_inr <= 0:
+            return None
+
+        kwargs: dict[str, Any] = {}
+        if state is not None:
+            from core.budget_policy import get_active_budget_policy
+
+            policy = get_active_budget_policy(str(state.org_id))
+            mission_cap = max(0.0, float(state.max_inr))
+            if policy is not None:
+                mission_cap = min(mission_cap, policy.per_mission_cap_inr)
+                kwargs["org_daily_cap_inr"] = policy.daily_cap_inr
+            kwargs.update(
+                {
+                    "org_id": str(state.org_id),
+                    "mission_id": str(state.mission_id),
+                    "mission_cap_inr": mission_cap,
+                    "mission_spent_inr": state.total_inr(),
+                }
+            )
+        return self._budget.reserve(max(0.0, float(amount_inr)), **kwargs)
+
+    def _record_entry(
+        self,
+        state: OpsState | None,
+        entry: LedgerEntry,
+        *,
+        reservation_id: str | None = None,
+    ) -> None:
         with self._lock:
             self._ledger.append(entry)
             if state is not None:
                 state.ledger.append(entry)
-        if self._budget is not None and entry.estimated_inr > 0:
-            self._budget.record_spend(entry.estimated_inr)
-
-    def _call_with_retry(self, fn: Callable[[], Any], op_name: str) -> Any:
         if self._budget is not None:
-            self._budget.check_available()
+            if reservation_id is not None:
+                self._budget.commit_reservation(reservation_id, entry.estimated_inr)
+            elif entry.estimated_inr > 0:
+                self._budget.record_spend(
+                    entry.estimated_inr,
+                    org_id=str(state.org_id) if state is not None else "",
+                    mission_id=str(state.mission_id) if state is not None else "",
+                )
+
+    def _call_with_retry(
+        self,
+        fn: Callable[[], Any],
+        op_name: str,
+        *,
+        reservation_id: str | None = None,
+    ) -> Any:
         last_exc: BaseException | None = None
         for attempt in range(self._max_retries + 1):
             try:
@@ -247,6 +292,12 @@ class SarvamGateway:
                 err_code = _extract_error_code(exc)
                 safe_msg = mask_secrets(str(exc))
                 if not should_retry:
+                    if (
+                        reservation_id is not None
+                        and self._budget is not None
+                        and not is_retryable_error(exc)
+                    ):
+                        self._budget.release_reservation(reservation_id)
                     logger.error(
                         "Sarvam %s failed (non-retryable or exhausted, status=%s, code=%s): %s",
                         op_name,
@@ -312,10 +363,16 @@ class SarvamGateway:
         if extra_kwargs:
             kwargs.update(extra_kwargs)
 
+        estimated_input_tokens = max(1, len(str(messages)) // 4)
+        reservation_id = self._reserve_budget(
+            estimate_inr(model, estimated_input_tokens, 0, max_tokens),
+            state,
+        )
         t0 = time.perf_counter()
         resp = self._call_with_retry(
             lambda: self._lazy.openai.chat.completions.create(**kwargs),
             op_name=f"chat_v2[{agent}:{model}]",
+            reservation_id=reservation_id,
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -348,7 +405,7 @@ class SarvamGateway:
             estimated_inr=cost_inr,
             request_id=request_id,
         )
-        self._record_entry(state, entry)
+        self._record_entry(state, entry, reservation_id=reservation_id)
         return resp
 
     def decide(
@@ -386,6 +443,11 @@ class SarvamGateway:
         if images and model == "clef":
             req_options = {"additional_body_parameters": {"images": list(images)}}
 
+        reserved_input_tokens = max(state_est, 1)
+        reservation_id = self._reserve_budget(
+            estimate_inr(model, reserved_input_tokens, 0, 4096),
+            ops_state,
+        )
         t0 = time.perf_counter()
         resp = self._call_with_retry(
             lambda: self._lazy.sarvam.decisions.create(
@@ -401,6 +463,7 @@ class SarvamGateway:
                 questions=questions,
             ),
             op_name=f"decide[{agent}:{model}]",
+            reservation_id=reservation_id,
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -421,7 +484,7 @@ class SarvamGateway:
             estimated_inr=cost_inr,
             request_id="",
         )
-        self._record_entry(ops_state, entry)
+        self._record_entry(ops_state, entry, reservation_id=reservation_id)
         return resp
 
     def embed(
@@ -435,11 +498,17 @@ class SarvamGateway:
         """Compute embeddings via Sarvam /v2 embeddings endpoint."""
         if not texts:
             return []
+        estimated_input_tokens = max(1, len(" ".join(texts)) // 4)
+        reservation_id = self._reserve_budget(
+            estimate_inr(model, estimated_input_tokens, 0, 0),
+            state,
+        )
         t0 = time.perf_counter()
         try:
             resp = self._call_with_retry(
                 lambda: self._lazy.openai.embeddings.create(model=model, input=texts),
                 op_name=f"embed[{agent}:{model}]",
+                reservation_id=reservation_id,
             )
         except Exception as exc:
             logger.warning(
@@ -467,7 +536,7 @@ class SarvamGateway:
             estimated_inr=cost_inr,
             request_id="",
         )
-        self._record_entry(state, entry)
+        self._record_entry(state, entry, reservation_id=reservation_id)
 
         data = getattr(resp, "data", None) or []
         vectors: list[list[float]] = []
@@ -496,6 +565,7 @@ class SarvamGateway:
         """Gateway-managed saaras:v4 STT call with retry, masking, and daily budget accounting."""
         from core.voice import STT_MODEL, transcribe_voice_command
 
+        reservation_id = self._reserve_budget(estimated_inr, state)
         t0 = time.perf_counter()
         result = self._call_with_retry(
             lambda: transcribe_voice_command(
@@ -508,6 +578,7 @@ class SarvamGateway:
                 keyterms=keyterms,
             ),
             op_name=f"stt[voice:{STT_MODEL}]",
+            reservation_id=reservation_id,
         )
         self._record_entry(
             state,
@@ -518,6 +589,7 @@ class SarvamGateway:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 estimated_inr=round(estimated_inr, 6),
             ),
+            reservation_id=reservation_id,
         )
         return result
 
@@ -533,6 +605,7 @@ class SarvamGateway:
         """Gateway-managed dictate-v1-2026-11-05 call with retry and daily budget accounting."""
         from core.voice import DICTATE_MODEL, dictate_postmortem_note
 
+        reservation_id = self._reserve_budget(estimated_inr, state)
         t0 = time.perf_counter()
         result = self._call_with_retry(
             lambda: dictate_postmortem_note(
@@ -542,6 +615,7 @@ class SarvamGateway:
                 language_code=language_code,
             ),
             op_name=f"dictate[voice:{DICTATE_MODEL}]",
+            reservation_id=reservation_id,
         )
         self._record_entry(
             state,
@@ -552,6 +626,7 @@ class SarvamGateway:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 estimated_inr=round(0.0 if result.get("degraded") else estimated_inr, 6),
             ),
+            reservation_id=reservation_id,
         )
         return result
 
@@ -567,6 +642,8 @@ class SarvamGateway:
         """Gateway-managed bulbul:v4-flash TTS call with retry and daily budget accounting."""
         from core.voice import TTS_MODEL, synthesize_p0_briefing
 
+        est_cost = round((len(text) / 1000.0) * 1.50, 6)
+        reservation_id = self._reserve_budget(est_cost, state)
         t0 = time.perf_counter()
         wav_bytes = self._call_with_retry(
             lambda: synthesize_p0_briefing(
@@ -577,8 +654,8 @@ class SarvamGateway:
                 enable_preprocessing=enable_preprocessing,
             ),
             op_name=f"tts[briefing:{TTS_MODEL}]",
+            reservation_id=reservation_id,
         )
-        est_cost = round((len(text) / 1000.0) * 1.50, 6)
         self._record_entry(
             state,
             LedgerEntry(
@@ -588,5 +665,6 @@ class SarvamGateway:
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 estimated_inr=est_cost,
             ),
+            reservation_id=reservation_id,
         )
         return wav_bytes

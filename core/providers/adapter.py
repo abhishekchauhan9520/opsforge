@@ -77,6 +77,64 @@ class ProviderGatewayAdapter:
         if state is not None:
             state.ledger.append(entry)
 
+    def _reserve_budget(
+        self,
+        *,
+        state: OpsState | None,
+        model: str,
+        input_tokens: int,
+        output_token_limit: int,
+    ) -> str | None:
+        """Reserve a conservative estimate before invoking a hosted provider."""
+        cost_category = str(getattr(self.info, "cost_category", "free"))
+        if cost_category in {"free", "local_compute"}:
+            return None
+
+        from core.client import estimate_inr
+
+        estimated_cost = estimate_inr(
+            model,
+            input_tokens,
+            0,
+            max(0, int(output_token_limit)),
+        )
+        kwargs: dict[str, Any] = {}
+        if state is not None:
+            from core.budget_policy import get_active_budget_policy
+
+            policy = get_active_budget_policy(str(state.org_id))
+            mission_cap = max(0.0, float(state.max_inr))
+            if policy is not None:
+                mission_cap = min(mission_cap, policy.per_mission_cap_inr)
+                kwargs["org_daily_cap_inr"] = policy.daily_cap_inr
+            kwargs.update(
+                {
+                    "org_id": str(state.org_id),
+                    "mission_id": str(state.mission_id),
+                    "mission_cap_inr": mission_cap,
+                    "mission_spent_inr": state.total_inr(),
+                }
+            )
+        return self._budget.reserve(estimated_cost, **kwargs)
+
+    def _invoke_reserved(
+        self,
+        reservation_id: str | None,
+        call: Callable[[], Any],
+    ) -> Any:
+        """Invoke a provider and release holds only for definitive request errors.
+
+        Timeouts and transient outages retain their reservation until its TTL;
+        the tracker conservatively finalizes that uncertain spend rather than
+        reopening the budget while a remote request may have been processed.
+        """
+        try:
+            return self._call_provider_with_parking(call)
+        except Exception as exc:
+            if reservation_id is not None and not _is_transient_provider_error(exc):
+                self._budget.release_reservation(reservation_id)
+            raise
+
     def _ledger_entry(
         self,
         *,
@@ -86,12 +144,13 @@ class ProviderGatewayAdapter:
         input_tokens: int,
         output_tokens: int,
         latency_ms: float,
+        reservation_id: str | None = None,
     ) -> None:
         from core.client import estimate_inr
 
         # Free/local providers must never accrue hosted INR cost.
         cost_category = str(getattr(self.info, "cost_category", "free"))
-        if cost_category == "free":
+        if cost_category in {"free", "local_compute"}:
             cost_inr = 0.0
         else:
             cost_inr = estimate_inr(model, input_tokens, 0, output_tokens)
@@ -110,15 +169,19 @@ class ProviderGatewayAdapter:
                 request_id="",
             ),
         )
-        if cost_inr > 0:
-            self._budget.record_spend(cost_inr)
+        if reservation_id is not None:
+            self._budget.commit_reservation(reservation_id, cost_inr)
+        elif cost_inr > 0:
+            self._budget.record_spend(
+                cost_inr,
+                org_id=str(state.org_id) if state is not None else "",
+                mission_id=str(state.mission_id) if state is not None else "",
+            )
 
     def _check_budget(self) -> None:
-        """Raise DailyBudgetExceededError before any hosted-capable call.
-
-        Free/local compute has no INR cost and is never blocked by the hosted cap.
-        """
-        if str(getattr(self.info, "cost_category", "free")) != "free":
+        """Compatibility preflight; new provider paths use atomic reservations."""
+        cost_category = str(getattr(self.info, "cost_category", "free"))
+        if cost_category not in {"free", "local_compute"}:
             self._budget.check_available()
 
     def _resolve_model(self, model: str | None, purpose: str) -> str:
@@ -149,18 +212,26 @@ class ProviderGatewayAdapter:
         temperature: float | None = None,
         extra_kwargs: dict[str, Any] | None = None,
     ) -> Any:
-        """Provider-backed chat completion with OpenAI-shaped response wrapper."""
+        """Provider-backed chat completion with atomic pre-call budget reservation."""
         if tools and "tool_calling" not in (getattr(self.info, "capabilities", set()) or set()):
             raise ToolUnavailableError(
                 f"provider {getattr(self.info, 'name', 'unknown')!r} does not support tool calling"
             )
-        self._check_budget()
-        t0 = time.perf_counter()
 
         input_tokens = _estimate_tokens(json.dumps(messages, ensure_ascii=False, default=str))
+        reservation_id = self._reserve_budget(
+            state=state,
+            model=model,
+            input_tokens=input_tokens,
+            output_token_limit=max_tokens,
+        )
+        t0 = time.perf_counter()
 
         if tools:
-            calls = self._call_provider_with_parking(lambda: self.provider.generate_with_tools(tools, messages))
+            calls = self._invoke_reserved(
+                reservation_id,
+                lambda: self.provider.generate_with_tools(tools, messages),
+            )
             tool_calls = [
                 SimpleNamespace(
                     id=str(call.get("id", "")),
@@ -173,15 +244,21 @@ class ProviderGatewayAdapter:
             ]
             content = ""
             message = SimpleNamespace(content=content, tool_calls=tool_calls)
-            output_tokens = 0
+            output_tokens = _estimate_tokens(json.dumps(calls, ensure_ascii=False, default=str)) if calls else 0
         elif response_format:
             schema = response_format.get("schema", {}) if isinstance(response_format, dict) else {}
-            structured = self._call_provider_with_parking(lambda: self.provider.generate_structured(schema, messages))
+            structured = self._invoke_reserved(
+                reservation_id,
+                lambda: self.provider.generate_structured(schema, messages),
+            )
             content = json.dumps(structured, ensure_ascii=False)
             message = SimpleNamespace(content=content, tool_calls=None)
             output_tokens = _estimate_tokens(content)
         else:
-            content = self._call_provider_with_parking(lambda: self.provider.generate(messages))
+            content = self._invoke_reserved(
+                reservation_id,
+                lambda: self.provider.generate(messages),
+            )
             message = SimpleNamespace(content=content, tool_calls=None)
             output_tokens = _estimate_tokens(content)
 
@@ -193,6 +270,7 @@ class ProviderGatewayAdapter:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             latency_ms=latency_ms,
+            reservation_id=reservation_id,
         )
 
         return SimpleNamespace(
@@ -206,7 +284,6 @@ class ProviderGatewayAdapter:
             ),
         )
 
-    # ------------------------------------------------------------------ decide
     def decide(
         self,
         *,
@@ -224,7 +301,6 @@ class ProviderGatewayAdapter:
         fallbacks instead of crashing.
         """
         model = self._resolve_model(model, "decisions")
-        self._check_budget()
         if images:
             capabilities = set(getattr(self.info, "capabilities", set()) or set())
             if "image" not in capabilities:
@@ -242,9 +318,19 @@ class ProviderGatewayAdapter:
                         "images must be base64 data URIs (data:image/...;base64,...), never remote URLs."
                     )
 
+        state_str = state_payload if isinstance(state_payload, str) else json.dumps(state_payload)
+        input_tokens = _estimate_tokens(state_str)
+        reservation_id = self._reserve_budget(
+            state=ops_state,
+            model=model,
+            input_tokens=input_tokens,
+            output_token_limit=512,
+        )
+
         t0 = time.perf_counter()
-        raw_answers = self._call_provider_with_parking(
-            lambda: self.provider.decide(state_payload, questions)
+        raw_answers = self._invoke_reserved(
+            reservation_id,
+            lambda: self.provider.decide(state_payload, questions),
         )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -275,22 +361,22 @@ class ProviderGatewayAdapter:
                 confidence=top_prob,
             )
 
-        state_str = state_payload if isinstance(state_payload, str) else json.dumps(state_payload)
+        output_tokens = _estimate_tokens(json.dumps(raw_answers, ensure_ascii=False, default=str)) if raw_answers else 0
         self._ledger_entry(
             state=ops_state,
             agent=agent,
             model=model,
-            input_tokens=_estimate_tokens(state_str),
-            output_tokens=0,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
             latency_ms=latency_ms,
+            reservation_id=reservation_id,
         )
 
         return SimpleNamespace(
             answers=answers,
-            usage=SimpleNamespace(input_tokens=0, output_tokens=0),
+            usage=SimpleNamespace(input_tokens=input_tokens, output_tokens=output_tokens),
         )
 
-    # ------------------------------------------------------------------ embed
     def embed(
         self,
         *,
@@ -303,19 +389,43 @@ class ProviderGatewayAdapter:
         model = self._resolve_model(model, "embeddings")
         if not texts:
             return []
-        self._check_budget()
+
+        input_tokens = _estimate_tokens(" ".join(texts))
+        reservation_id = self._reserve_budget(
+            state=state,
+            model=model,
+            input_tokens=input_tokens,
+            output_token_limit=0,
+        )
         t0 = time.perf_counter()
-        vectors = self._call_provider_with_parking(lambda: self.provider.embed(texts))
+        vectors = self._invoke_reserved(
+            reservation_id,
+            lambda: self.provider.embed(texts),
+        )
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
         if not vectors:
+            # Preserve the keyword-fallback contract for free providers. Hosted
+            # requests still need their input cost settled when the result is empty.
+            if reservation_id is not None:
+                self._ledger_entry(
+                    state=state,
+                    agent=agent,
+                    model=model,
+                    input_tokens=input_tokens,
+                    output_tokens=0,
+                    latency_ms=latency_ms,
+                    reservation_id=reservation_id,
+                )
             return None
 
         self._ledger_entry(
             state=state,
             agent=agent,
             model=model,
-            input_tokens=_estimate_tokens(" ".join(texts)),
+            input_tokens=input_tokens,
             output_tokens=0,
             latency_ms=latency_ms,
+            reservation_id=reservation_id,
         )
         return [[float(value) for value in vector] for vector in vectors]

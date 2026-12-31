@@ -59,6 +59,45 @@ class ProviderRegistry:
                 return provider
         return None
 
+    def select_for_execution(self) -> Any:
+        """Select the configured execution provider without silent hosted fallback.
+
+        Precedence:
+        1. Explicit OPSFORGE_PROVIDER selection.
+        2. Ollama when OLLAMA_ENABLED=1 (local-first).
+        3. Configured Sarvam provider.
+        4. Explicit mock provider.
+        5. Noop provider for offline/deterministic operation.
+
+        An explicitly requested but unavailable provider is an error. A selected
+        provider outage is handled by the gateway/orchestrator; it is never
+        silently replaced by a different provider.
+        """
+        requested = os.getenv("OPSFORGE_PROVIDER", "").strip().lower()
+        if requested:
+            provider = self.get(requested)
+            if provider is None:
+                raise RuntimeError(
+                    f"OPSFORGE_PROVIDER={requested!r} is not available; "
+                    f"registered providers: {', '.join(self.list_available()) or 'none'}"
+                )
+            return provider
+
+        if os.getenv("OLLAMA_ENABLED", "").strip() == "1":
+            provider = self.get("ollama")
+            if provider is None:
+                raise RuntimeError(
+                    "OLLAMA_ENABLED=1 but the Ollama provider was not registered"
+                )
+            return provider
+
+        for name in ("sarvam", "mock", "noop"):
+            provider = self.get(name)
+            if provider is not None:
+                return provider
+
+        raise RuntimeError("no OpsForge execution provider is configured")
+
     @classmethod
     def create_default(cls, include_sarvam: bool = True) -> ProviderRegistry:
         """Create a local-first registry; Sarvam is opt-in via SARVAM_API_KEY."""
@@ -66,13 +105,20 @@ class ProviderRegistry:
 
         registry = cls()
         registry.register("noop", NoopProvider())
+        requested_provider = os.getenv("OPSFORGE_PROVIDER", "").strip().lower()
 
-        if os.getenv("OLLAMA_ENABLED", "").strip() == "1":
+        if (
+            os.getenv("OLLAMA_ENABLED", "").strip() == "1"
+            or requested_provider == "ollama"
+        ):
             from core.providers.ollama import OllamaProvider
 
             registry.register("ollama", OllamaProvider())
 
-        if os.getenv("OPSFORGE_MOCK_PROVIDER", "").strip() == "1":
+        if (
+            os.getenv("OPSFORGE_MOCK_PROVIDER", "").strip() == "1"
+            or requested_provider == "mock"
+        ):
             from core.providers.mock import MockProvider
 
             registry.register("mock", MockProvider())
