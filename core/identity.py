@@ -128,6 +128,8 @@ class IdentityStore:
 
     def __new__(cls, db_path: Path | str | None = None):
         backend = os.getenv("OPSFORGE_DB_BACKEND", "sqlite").strip().lower()
+        if backend not in {"sqlite", "postgresql"}:
+            raise ValueError("OPSFORGE_DB_BACKEND must be sqlite or postgresql")
         if cls is IdentityStore and backend == "postgresql":
             if db_path is not None:
                 raise ValueError("db_path cannot be supplied when PostgreSQL is selected")
