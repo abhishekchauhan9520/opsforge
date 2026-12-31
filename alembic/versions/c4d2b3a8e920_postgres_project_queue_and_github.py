@@ -35,6 +35,11 @@ def upgrade() -> None:
         sa.Column("created_utc", sa.DateTime(timezone=True), nullable=False),
         sa.Column("updated_utc", sa.DateTime(timezone=True), nullable=False),
         sa.Column("error", sa.Text(), nullable=False),
+        sa.Column("spend_inr", sa.Float(), nullable=False, server_default="0"),
+        sa.Column("worker_steps", sa.Integer(), nullable=False, server_default="0"),
+        sa.Column("cancelled", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("done", sa.Boolean(), nullable=False, server_default=sa.false()),
+        sa.Column("halt_reason", sa.Text(), nullable=False, server_default=""),
         sa.ForeignKeyConstraint(
             ["org_id"], ["organizations.id"], ondelete="CASCADE",
             name="fk_mission_jobs_organization",
