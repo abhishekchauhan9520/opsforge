@@ -149,6 +149,36 @@ class SQLiteMemory:
                 "CREATE INDEX IF NOT EXISTS idx_github_deliveries_project "
                 "ON github_webhook_deliveries(org_id, project_id, created_utc)"
             )
+            durable_project_columns = self._table_columns(db, "projects")
+            durable_project_required = {
+                "id",
+                "org_id",
+                "name",
+                "repository_scope",
+                "created_at",
+                "updated_at",
+            }
+            if durable_project_required.issubset(durable_project_columns):
+                from core.state import utc_now_iso
+
+                for row in db.execute(
+                    """
+                    SELECT project_id, name, metadata_json, org_id
+                    FROM memory_projects
+                    """
+                ).fetchall():
+                    try:
+                        metadata = json.loads(row["metadata_json"])
+                    except json.JSONDecodeError:
+                        metadata = {}
+                    self._sync_durable_project(
+                        db,
+                        project_id=str(row["project_id"]),
+                        name=str(row["name"]),
+                        metadata=metadata if isinstance(metadata, dict) else {},
+                        org_id=str(row["org_id"]),
+                        now=utc_now_iso(),
+                    )
 
     @staticmethod
     def normalize_github_repository(repository: str | None) -> str | None:
