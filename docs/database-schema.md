@@ -88,11 +88,18 @@ A PostgreSQL-native identity adapter and transactional cross-store migration
 are still required before treating PostgreSQL as a fully unified identity and
 durable-data backend.
 
-The online Alembic runner performs this identity-store initialization before
-executing schema revisions against SQLite. This ordering is required so an
-existing legacy `organizations`/`users` authentication schema is moved out of
-the way before the initial durable-data migration creates its own tables with
-those names. PostgreSQL migrations skip this SQLite-specific preflight.
+The online Alembic runner performs both the identity-store and
+`SQLiteMemory` preflights before executing schema revisions against SQLite.
+This ordering moves legacy authentication tables to `auth_*` and legacy
+local-memory tables to `memory_*` before the initial durable-data migration
+creates its own unprefixed `organizations`, `users`, `projects`, and
+`missions` tables. PostgreSQL migrations skip this SQLite-specific preflight.
+
+The local project registry mirrors a project into the durable ORM `projects`
+table when the tenant's durable `organizations` row is present. This gives
+durable missions a valid `project_id` foreign key while keeping local incident
+memory isolated. The current project/identity bridge is SQLite-specific; the
+PostgreSQL-native identity and project bridge remains a required follow-on.
 
 ## Operational requirements
 
