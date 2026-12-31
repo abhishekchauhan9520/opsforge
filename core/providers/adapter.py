@@ -91,7 +91,7 @@ class ProviderGatewayAdapter:
 
         # Free/local providers must never accrue hosted INR cost.
         cost_category = str(getattr(self.info, "cost_category", "free"))
-        if cost_category == "free":
+        if cost_category in {"free", "local_compute"}:
             cost_inr = 0.0
         else:
             cost_inr = estimate_inr(model, input_tokens, 0, output_tokens)
@@ -118,7 +118,8 @@ class ProviderGatewayAdapter:
 
         Free/local compute has no INR cost and is never blocked by the hosted cap.
         """
-        if str(getattr(self.info, "cost_category", "free")) != "free":
+        cost_category = str(getattr(self.info, "cost_category", "free"))
+        if cost_category not in {"free", "local_compute"}:
             self._budget.check_available()
 
     def _resolve_model(self, model: str | None, purpose: str) -> str:
