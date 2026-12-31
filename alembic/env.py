@@ -46,9 +46,13 @@ def _prepare_sqlite_identity_schema() -> None:
         raise ValueError("OPSFORGE_DB_BACKEND must be sqlite or postgresql")
 
     from core.identity import IdentityStore
+    from core.sqlite_memory import SQLiteMemory
 
     db_path = os.getenv("OPSFORGE_DB", "opsforge.db").strip() or "opsforge.db"
     IdentityStore(db_path)
+    # SQLiteMemory renames its legacy projects/missions/incidents tables to
+    # memory_* before Alembic creates the ORM tables with those original names.
+    SQLiteMemory(db_path)
 
 
 def _include_object(object, name, type_, reflected, compare_to):
