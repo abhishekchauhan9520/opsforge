@@ -50,6 +50,12 @@ A database that already contains the SQLAlchemy/Alembic `organizations` and
 `users` tables is supported: the identity store creates its separate
 `auth_*` tables and does not modify the durable-data schema.
 
+The online Alembic runner performs this identity-store initialization before
+executing schema revisions against SQLite. This ordering is required so an
+existing legacy `organizations`/`users` authentication schema is moved out of
+the way before the initial durable-data migration creates its own tables with
+those names. PostgreSQL migrations skip this SQLite-specific preflight.
+
 ## Operational requirements
 
 1. Back up the SQLite database before an application upgrade.
