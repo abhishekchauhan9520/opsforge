@@ -109,6 +109,17 @@ def test_github_repository_binding_is_unique_and_tenant_mapped(tmp_path) -> None
     listed = store.list_projects(org_id="org_acme")
     assert listed[0]["metadata"]["github_repository"] == "acme/payments"
 
+    # Updating only the project name/scope must not silently disconnect GitHub.
+    store.upsert_project(
+        "payments",
+        "Payments Platform",
+        {"repository_scope": "services/payments/"},
+        org_id="org_acme",
+    )
+    still_connected = store.find_project_by_github_repository("acme/payments")
+    assert still_connected is not None
+    assert still_connected["name"] == "Payments Platform"
+
     try:
         store.upsert_project(
             "payments-copy",
