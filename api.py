@@ -514,7 +514,11 @@ def get_mission(
 def list_budget_policies_route(
     principal: Principal = Depends(require("read")),
 ) -> dict[str, Any]:
-    from core.budget_policy import budget_policy_table_exists, get_active_budget_policy, list_budget_policies
+    from core.budget_policy import (
+        budget_policy_table_exists,
+        get_active_budget_policy,
+        list_budget_policies,
+    )
 
     if not budget_policy_table_exists():
         return {
@@ -612,10 +616,11 @@ def update_budget_policy(
     request: Request,
     principal: Principal = Depends(require("settings_write")),
 ) -> dict[str, Any]:
+    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+
     from core.budget_policy import budget_policy_table_exists
     from core.database import session_factory
     from core.models import BudgetPolicy
-    from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
     if not budget_policy_table_exists():
         raise HTTPException(
@@ -675,10 +680,11 @@ def deactivate_budget_policy(
     request: Request,
     principal: Principal = Depends(require("settings_write")),
 ) -> dict[str, Any]:
+    from sqlalchemy.exc import SQLAlchemyError
+
     from core.budget_policy import budget_policy_table_exists
     from core.database import session_factory
     from core.models import BudgetPolicy
-    from sqlalchemy.exc import SQLAlchemyError
 
     if not budget_policy_table_exists():
         raise HTTPException(
