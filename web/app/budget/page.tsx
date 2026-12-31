@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { BudgetSummary, getBudget } from "@/lib/api";
+import { type BudgetSummary, getBudget } from "@/lib/api";
 
 function inr(value: number | null | undefined, digits = 4): string {
   return value === null || value === undefined ? "—" : `₹${value.toFixed(digits)}`;
