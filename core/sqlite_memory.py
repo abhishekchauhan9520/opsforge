@@ -141,11 +141,16 @@ class SQLiteMemory:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT org_id FROM projects WHERE project_id=?", (project_id,)
+                "SELECT org_id, github_repository FROM projects WHERE project_id=?",
+                (project_id,),
             ).fetchone()
             if existing is not None and str(existing["org_id"]) != org_id:
                 db.rollback()
                 raise ValueError("project_id is already in use")
+            if existing is not None and github_repository is None:
+                github_repository = str(existing["github_repository"] or "") or None
+                if github_repository:
+                    clean_metadata["github_repository"] = github_repository
             try:
                 if existing is None:
                     db.execute(
