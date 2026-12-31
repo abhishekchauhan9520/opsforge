@@ -414,6 +414,7 @@ class AuditEventModel(Base):
     __table_args__ = (
         Index("ix_audit_events_org_created", "org_id", "timestamp"),
         Index("ix_audit_events_request", "request_id"),
+        Index("uq_audit_events_org_sequence", "org_id", "sequence", unique=True),
     )
 
 
