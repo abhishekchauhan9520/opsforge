@@ -40,6 +40,11 @@ class SQLiteMemory:
             ("projects", "memory_projects", {"project_id", "metadata_json"}),
             ("missions", "memory_missions", {"mission_id", "state_json"}),
             ("incidents", "memory_incidents", {"incident_id", "fix_commands_json"}),
+            (
+                "github_webhook_deliveries",
+                "memory_github_webhook_deliveries",
+                {"delivery_id", "repository", "org_id", "project_id", "mission_id", "status", "created_utc"},
+            ),
         )
         for old_name, new_name, required_columns in legacy_tables:
             columns = cls._table_columns(db, old_name)
@@ -122,7 +127,7 @@ class SQLiteMemory:
             )
             db.execute(
                 """
-                CREATE TABLE IF NOT EXISTS github_webhook_deliveries (
+                CREATE TABLE IF NOT EXISTS memory_github_webhook_deliveries (
                     delivery_id TEXT PRIMARY KEY,
                     repository TEXT NOT NULL,
                     org_id TEXT NOT NULL,
@@ -137,17 +142,17 @@ class SQLiteMemory:
             delivery_columns = {
                 row[1]
                 for row in db.execute(
-                    "PRAGMA table_info(github_webhook_deliveries)"
+                    "PRAGMA table_info(memory_github_webhook_deliveries)"
                 ).fetchall()
             }
             if "event_fingerprint" not in delivery_columns:
                 db.execute(
-                    "ALTER TABLE github_webhook_deliveries "
+                    "ALTER TABLE memory_github_webhook_deliveries "
                     "ADD COLUMN event_fingerprint TEXT NOT NULL DEFAULT ''"
                 )
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_github_deliveries_project "
-                "ON github_webhook_deliveries(org_id, project_id, created_utc)"
+                "ON memory_github_webhook_deliveries(org_id, project_id, created_utc)"
             )
             durable_project_columns = self._table_columns(db, "projects")
             durable_project_required = {
@@ -411,7 +416,7 @@ class SQLiteMemory:
         with self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
-                "SELECT * FROM github_webhook_deliveries WHERE delivery_id=?",
+                "SELECT * FROM memory_github_webhook_deliveries WHERE delivery_id=?",
                 (delivery,),
             ).fetchone()
             if existing is not None:
@@ -438,7 +443,7 @@ class SQLiteMemory:
 
             db.execute(
                 """
-                INSERT INTO github_webhook_deliveries(
+                INSERT INTO memory_github_webhook_deliveries(
                     delivery_id, repository, org_id, project_id, mission_id,
                     event_fingerprint, status, created_utc
                 ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)
@@ -454,7 +459,7 @@ class SQLiteMemory:
                 ),
             )
             row = db.execute(
-                "SELECT * FROM github_webhook_deliveries WHERE delivery_id=?",
+                "SELECT * FROM memory_github_webhook_deliveries WHERE delivery_id=?",
                 (delivery,),
             ).fetchone()
             db.commit()
@@ -487,7 +492,7 @@ class SQLiteMemory:
                 (project_id,),
             ).fetchone()[0]
             delivery_count = db.execute(
-                "SELECT COUNT(*) FROM github_webhook_deliveries WHERE project_id=?",
+                "SELECT COUNT(*) FROM memory_github_webhook_deliveries WHERE project_id=?",
                 (project_id,),
             ).fetchone()[0]
             if mission_count or incident_count or delivery_count:
