@@ -534,9 +534,13 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
     content_length = request.headers.get("content-length")
     if content_length and content_length.isdigit() and int(content_length) > MAX_WEBHOOK_BODY_BYTES:
         raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
-    body = await request.body()
-    if len(body) > MAX_WEBHOOK_BODY_BYTES:
-        raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
+
+    body_buffer = bytearray()
+    async for chunk in request.stream():
+        if len(body_buffer) + len(chunk) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(status_code=413, detail="GitHub webhook payload exceeds size limit")
+        body_buffer.extend(chunk)
+    body = bytes(body_buffer)
 
     signature = request.headers.get("X-Hub-Signature-256", "")
     if not verify_github_webhook_signature(body, signature, secret):
@@ -577,8 +581,8 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
     mission_digest = hashlib.sha256(delivery_id.encode("utf-8")).hexdigest()[:24]
     mission_id = f"mission_github_{mission_digest}"
     user_goal = (
-        f"Investigate failed GitHub Actions workflow {event['workflow_name']!r} "
-        f"for {event['repository']} at commit {event['head_sha']}."
+        f"Investigate a failed GitHub Actions workflow for {event['repository']} "
+        f"at commit {event['head_sha']}."
     )
     try:
         max_inr = max(0.0, float(os.getenv("OPSFORGE_CI_MAX_INR", "5.0")))
@@ -603,12 +607,16 @@ async def github_actions_webhook(request: Request) -> dict[str, Any]:
             mission_payload,
             org_id=str(project["org_id"]),
         )
+        event_fingerprint = hashlib.sha256(
+            json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         created_delivery, delivery = store.register_github_delivery(
             delivery_id=delivery_id,
             repository=str(event["repository"]),
             org_id=str(project["org_id"]),
             project_id=str(project["project_id"]),
             mission_id=mission_id,
+            event_fingerprint=event_fingerprint,
         )
     except (MissionScopeConflict, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
