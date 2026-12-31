@@ -102,3 +102,31 @@ def test_missing_explicit_execution_provider_fails_closed(
     registry = ProviderRegistry()
     with pytest.raises(RuntimeError, match="not available"):
         registry.select_for_execution()
+
+
+def test_create_default_registers_explicit_ollama_without_enable_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from core.providers.ollama import OllamaProvider
+
+    class HealthyOllamaResponse:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    monkeypatch.setenv("OPSFORGE_PROVIDER", "ollama")
+    monkeypatch.delenv("OLLAMA_ENABLED", raising=False)
+    monkeypatch.setenv("OLLAMA_MODEL", "local-test-model")
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda *_args, **_kwargs: HealthyOllamaResponse(),
+    )
+
+    registry = ProviderRegistry.create_default(include_sarvam=False)
+
+    assert isinstance(registry.get("ollama"), OllamaProvider)
+    assert registry.select_for_execution() is registry.get("ollama")
